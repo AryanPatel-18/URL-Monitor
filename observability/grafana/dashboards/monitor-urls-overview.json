@@ -1,0 +1,459 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Scheduler & Transactional Outbox",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ms" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 1 },
+      "id": 1,
+      "title": "Scheduler Tick Lag",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "monitor_urls_scheduler_tick_lag_ms",
+          "legendFormat": "latest lag (ms) [{{process_role}}]",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_scheduler_tick_lag_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "p95 tick lag (ms)",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 1 },
+      "id": 2,
+      "title": "Due Jobs & Timing Wheel Entries",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(monitor_urls_scheduler_due_jobs_total[1m])",
+          "legendFormat": "due jobs/s",
+          "refId": "A"
+        },
+        {
+          "expr": "monitor_urls_scheduler_timing_wheel_entries",
+          "legendFormat": "timing wheel entries",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 1 },
+      "id": 3,
+      "title": "Scheduling Delay & Config Event Lag (p95)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_scheduler_scheduling_delay_seconds_bucket[5m])))",
+          "legendFormat": "p95 scheduling delay",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_scheduler_config_event_processing_lag_seconds_bucket[5m])))",
+          "legendFormat": "p95 config event lag",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 8 },
+      "id": 4,
+      "title": "Outbox Backlog (PENDING)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "monitor_urls_outbox_backlog",
+          "legendFormat": "pending outbox events",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 8 },
+      "id": 5,
+      "title": "Outbox Publish Outcomes",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_outbox_publish_total[1m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 },
+      "id": 200,
+      "title": "Monitoring Workers",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 16 },
+      "id": 6,
+      "title": "Worker Active Concurrency",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "monitor_urls_worker_active_concurrency",
+          "legendFormat": "active HTTP checks [{{process_role}}]",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 16 },
+      "id": 7,
+      "title": "Worker HTTP Request Duration (p50 / p95)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(monitor_urls_worker_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_worker_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 16 },
+      "id": 8,
+      "title": "Worker HTTP Status Distribution & Errors",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (status_class) (rate(monitor_urls_worker_http_responses_total[1m]))",
+          "legendFormat": "http {{status_class}}",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(monitor_urls_worker_timeouts_total[1m])",
+          "legendFormat": "timeouts/s",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(monitor_urls_worker_network_errors_total[1m])",
+          "legendFormat": "network errors/s",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(monitor_urls_worker_stale_jobs_discarded_total[1m])",
+          "legendFormat": "stale discarded/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 },
+      "id": 300,
+      "title": "Result Processor & Incidents",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 24 },
+      "id": 9,
+      "title": "Result Processing Latency (p95)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_result_processing_latency_seconds_bucket[5m])))",
+          "legendFormat": "p95 processing latency",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 24 },
+      "id": 10,
+      "title": "Result Insert Throughput & Duplicates",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(monitor_urls_result_inserted_total[1m])",
+          "legendFormat": "inserted/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(monitor_urls_result_duplicates_total[1m])",
+          "legendFormat": "duplicates/s",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 24 },
+      "id": 11,
+      "title": "Incident Transitions & Result Backlog",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (transition) (rate(monitor_urls_incident_transitions_total[5m]))",
+          "legendFormat": "incident {{transition}}/s",
+          "refId": "A"
+        },
+        {
+          "expr": "monitor_urls_result_backlog",
+          "legendFormat": "result backlog",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 },
+      "id": 400,
+      "title": "Notification Workers",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 32 },
+      "id": 12,
+      "title": "Notification Delivery Outcomes",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(monitor_urls_notification_emails_sent_total[5m])",
+          "legendFormat": "emails sent/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(monitor_urls_notification_delivery_failures_total[5m])",
+          "legendFormat": "failures/s",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(monitor_urls_notification_retries_total[5m])",
+          "legendFormat": "retries/s",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(monitor_urls_notification_dead_letter_total[5m])",
+          "legendFormat": "dead-letter/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 32 },
+      "id": 13,
+      "title": "Notification Delivery Latency (p95)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_notification_delivery_latency_seconds_bucket[5m])))",
+          "legendFormat": "p95 delivery latency",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 39 },
+      "id": 500,
+      "title": "Spring Boot, HikariCP & Kafka Infrastructure",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 40 },
+      "id": 14,
+      "title": "API HTTP Server Requests",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (uri, status) (rate(http_server_requests_seconds_count[1m]))",
+          "legendFormat": "{{uri}} ({{status}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 40 },
+      "id": 15,
+      "title": "HikariCP Connection Pool",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "hikaricp_connections_active",
+          "legendFormat": "active",
+          "refId": "A"
+        },
+        {
+          "expr": "hikaricp_connections_idle",
+          "legendFormat": "idle",
+          "refId": "B"
+        },
+        {
+          "expr": "hikaricp_connections_pending",
+          "legendFormat": "pending",
+          "refId": "C"
+        },
+        {
+          "expr": "hikaricp_connections_max",
+          "legendFormat": "max",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 40 },
+      "id": 16,
+      "title": "Kafka Consumer Lag & Producer Rate",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "kafka_consumer_fetch_manager_records_lag_max",
+          "legendFormat": "max consumer lag",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(kafka_producer_record_send_total[1m])",
+          "legendFormat": "producer sends/s",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(kafka_producer_record_error_total[1m])",
+          "legendFormat": "producer errors/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "bytes" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 47 },
+      "id": 17,
+      "title": "JVM Heap Memory Used",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (id) (jvm_memory_used_bytes{area=\"heap\"})",
+          "legendFormat": "{{id}}",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["monitor-urls", "observability"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "Monitor URLs — Overview",
+  "uid": "monitor-urls-overview",
+  "version": 1
+}

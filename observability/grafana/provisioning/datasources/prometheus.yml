@@ -1,0 +1,16 @@
+# Local/dev Grafana datasource provisioning for Monitor URLs.
+# Production Grafana hosting remains OPEN (C-6 in docs/STAGE_STATUS.md).
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s

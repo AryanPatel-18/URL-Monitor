@@ -1,0 +1,35 @@
+# Local/dev Prometheus base scrape configuration for Monitor URLs.
+# Production Prometheus hosting and topology remain OPEN (C-6 in docs/STAGE_STATUS.md).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: monitor-urls-app
+    metrics_path: /actuator/prometheus
+    static_configs:
+      # Use host.docker.internal when Prometheus runs in Docker and Spring Boot runs on the host,
+      # or switch to localhost:8080 / service DNS names in local compose setups.
+      - targets:
+          - host.docker.internal:8080
+        labels:
+          application: UrlMonitor
+          environment: local
+
+  # Optional multi-role local scrape job template (uncomment when running isolated roles on distinct ports):
+  # - job_name: monitor-urls-roles
+  #   metrics_path: /actuator/prometheus
+  #   static_configs:
+  #     - targets: ["host.docker.internal:8080"]
+  #       labels: { role: api }
+  #     - targets: ["host.docker.internal:8081"]
+  #       labels: { role: outbox }
+  #     - targets: ["host.docker.internal:8082"]
+  #       labels: { role: scheduler }
+  #     - targets: ["host.docker.internal:8083"]
+  #       labels: { role: worker }
+  #     - targets: ["host.docker.internal:8084"]
+  #       labels: { role: result }
+  #     - targets: ["host.docker.internal:8085"]
+  #       labels: { role: notification }

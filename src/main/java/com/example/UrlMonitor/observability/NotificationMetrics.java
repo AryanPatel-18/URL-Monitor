@@ -1,5 +1,71 @@
 package com.example.UrlMonitor.observability;
 
-public class NotificationMetrics {
-}
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.springframework.stereotype.Component;
 
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Micrometer metrics for Notification Workers delivering incident alerts (Section 13.2).
+ */
+@Component
+public class NotificationMetrics {
+
+    private final Counter emailsSentCounter;
+    private final Counter deliveryFailuresCounter;
+    private final Counter retriesCounter;
+    private final Counter deadLetterCounter;
+    private final Timer deliveryLatencyTimer;
+
+    public NotificationMetrics(MeterRegistry meterRegistry) {
+        this.emailsSentCounter = Counter.builder("monitor.urls.notification.emails.sent")
+                .description("Total incident/recovery emails successfully delivered")
+                .register(meterRegistry);
+
+        this.deliveryFailuresCounter = Counter.builder("monitor.urls.notification.delivery.failures")
+                .description("Total notification delivery failures")
+                .register(meterRegistry);
+
+        this.retriesCounter = Counter.builder("monitor.urls.notification.retries")
+                .description("Total notification delivery retry attempts")
+                .register(meterRegistry);
+
+        this.deadLetterCounter = Counter.builder("monitor.urls.notification.dead.letter")
+                .description("Total notification events routed to dead-letter")
+                .register(meterRegistry);
+
+        this.deliveryLatencyTimer = Timer.builder("monitor.urls.notification.delivery.latency")
+                .description("Notification delivery latency")
+                .publishPercentileHistogram()
+                .register(meterRegistry);
+    }
+
+    public void incrementEmailsSent() {
+        emailsSentCounter.increment();
+    }
+
+    public void incrementDeliveryFailures() {
+        deliveryFailuresCounter.increment();
+    }
+
+    public void incrementRetries() {
+        retriesCounter.increment();
+    }
+
+    public void incrementDeadLetter() {
+        deadLetterCounter.increment();
+    }
+
+    public void recordDeliveryLatency(Duration latency) {
+        if (latency != null && !latency.isNegative()) {
+            deliveryLatencyTimer.record(latency);
+        }
+    }
+
+    public void recordDeliveryLatencyMs(long latencyMs) {
+        deliveryLatencyTimer.record(Math.max(0L, latencyMs), TimeUnit.MILLISECONDS);
+    }
+}
