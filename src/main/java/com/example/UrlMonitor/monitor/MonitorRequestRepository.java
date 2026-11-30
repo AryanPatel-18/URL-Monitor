@@ -1,6 +1,7 @@
 package com.example.UrlMonitor.monitor;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
 
 import java.util.List;
 import java.util.Optional;
@@ -13,4 +14,19 @@ public interface MonitorRequestRepository extends JpaRepository<MonitorRequest, 
     List<MonitorRequest> findAllByMonitorIdOrderByCreatedAtAsc(UUID monitorId);
 
     Optional<MonitorRequest> findByIdAndMonitorId(UUID id, UUID monitorId);
+
+    @Query("""
+            SELECT new com.example.UrlMonitor.monitor.MonitorRequestScheduleSnapshot(
+                mr.id,
+                mr.monitorId,
+                mr.intervalSeconds,
+                mr.timeoutMs,
+                mr.scheduleAnchorAt,
+                mr.version,
+                CASE WHEN (m.active = true AND mr.active = true) THEN true ELSE false END
+            )
+            FROM MonitorRequest mr
+            JOIN Monitor m ON mr.monitorId = m.id
+            """)
+    List<MonitorRequestScheduleSnapshot> findAllScheduleSnapshots();
 }

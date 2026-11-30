@@ -58,4 +58,43 @@ class KafkaContractsTest {
         assertThat(event.schemaVersion()).isEqualTo(MonitorConfigEvent.CURRENT_SCHEMA_VERSION);
         assertThat(event.effectiveActive()).isTrue();
     }
+
+    @Test
+    void checkDueEventAcceptsValidThinContract() {
+        UUID executionId = UUID.randomUUID();
+        UUID monitorRequestId = UUID.randomUUID();
+        Instant scheduledAt = Instant.now();
+
+        CheckDueEvent event = new CheckDueEvent(executionId, monitorRequestId, scheduledAt, 5000, 1L);
+
+        assertThat(event.executionId()).isEqualTo(executionId);
+        assertThat(event.monitorRequestId()).isEqualTo(monitorRequestId);
+        assertThat(event.scheduledAt()).isEqualTo(scheduledAt);
+        assertThat(event.timeoutMs()).isEqualTo(5000);
+        assertThat(event.configVersion()).isEqualTo(1L);
+    }
+
+    @Test
+    void checkDueEventRejectsInvalidFields() {
+        UUID executionId = UUID.randomUUID();
+        UUID monitorRequestId = UUID.randomUUID();
+        Instant scheduledAt = Instant.now();
+
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(null, monitorRequestId, scheduledAt, 5000, 1L));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, null, scheduledAt, 5000, 1L));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, monitorRequestId, null, 5000, 1L));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, monitorRequestId, scheduledAt, null, 1L));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, monitorRequestId, scheduledAt, 0, 1L));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, monitorRequestId, scheduledAt, -100, 1L));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, monitorRequestId, scheduledAt, 5000, null));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                new CheckDueEvent(executionId, monitorRequestId, scheduledAt, 5000, 0L));
+    }
 }
