@@ -20,6 +20,9 @@ public final class KafkaTopics {
     /** Check execution outcomes from monitoring workers to result processor (key: monitor_request_id). */
     public static final String CHECKS_RESULTS = "checks.results";
 
+    /** Dead-letter queue for malformed or unrecoverable check result records (key: monitor_request_id). */
+    public static final String CHECKS_RESULTS_DLQ = "checks.results.dlq";
+
     /** Incident open/recovery notification jobs from result processor to notification workers (key: incident_id). */
     public static final String NOTIFICATIONS = "notifications";
 
@@ -29,6 +32,7 @@ public final class KafkaTopics {
     public static final int CHECKS_DUE_RETRY_PARTITIONS = 3;
     public static final int CHECKS_DUE_DLQ_PARTITIONS = 3;
     public static final int CHECKS_RESULTS_PARTITIONS = 6;
+    public static final int CHECKS_RESULTS_DLQ_PARTITIONS = 3;
     public static final int NOTIFICATIONS_PARTITIONS = 3;
 
     /** K-7 confirmed partition-key field names. */

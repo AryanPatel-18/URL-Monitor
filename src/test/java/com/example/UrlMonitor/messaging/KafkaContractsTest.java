@@ -20,6 +20,7 @@ class KafkaContractsTest {
         NewTopic checksDueRetry = config.checksDueRetryTopic();
         NewTopic checksDueDlq = config.checksDueDlqTopic();
         NewTopic checksResults = config.checksResultsTopic();
+        NewTopic checksResultsDlq = config.checksResultsDlqTopic();
         NewTopic notifications = config.notificationsTopic();
 
         assertThat(configEvents.name()).isEqualTo(KafkaTopics.MONITOR_CONFIG_EVENTS);
@@ -39,6 +40,11 @@ class KafkaContractsTest {
 
         assertThat(checksResults.name()).isEqualTo(KafkaTopics.CHECKS_RESULTS);
         assertThat(checksResults.numPartitions()).isEqualTo(6);
+
+        assertThat(checksResultsDlq.name()).isEqualTo(KafkaTopics.CHECKS_RESULTS_DLQ);
+        assertThat(checksResultsDlq.name()).isEqualTo("checks.results.dlq");
+        assertThat(checksResultsDlq.numPartitions()).isEqualTo(3);
+        assertThat(checksResultsDlq.replicationFactor()).isEqualTo((short) 1);
 
         assertThat(notifications.name()).isEqualTo(KafkaTopics.NOTIFICATIONS);
         assertThat(notifications.numPartitions()).isEqualTo(3);
@@ -106,5 +112,92 @@ class KafkaContractsTest {
                 new CheckDueEvent(executionId, monitorRequestId, scheduledAt, 5000, null));
         assertThatIllegalArgumentException().isThrownBy(() ->
                 new CheckDueEvent(executionId, monitorRequestId, scheduledAt, 5000, 0L));
+    }
+
+    @Test
+    void checkResultEventPreservesExecutionAndOutcomeFields() {
+        UUID executionId = UUID.randomUUID();
+        UUID monitorRequestId = UUID.randomUUID();
+        Instant checkedAt = Instant.now();
+        Instant completedAt = checkedAt.plusMillis(142);
+
+        CheckResultEvent successEvent = new CheckResultEvent(
+                executionId,
+                monitorRequestId,
+                true,
+                200,
+                142L,
+                null,
+                null,
+                checkedAt,
+                completedAt
+        );
+
+        assertThat(successEvent.executionId()).isEqualTo(executionId);
+        assertThat(successEvent.monitorRequestId()).isEqualTo(monitorRequestId);
+        assertThat(successEvent.isSuccess()).isTrue();
+        assertThat(successEvent.httpStatusCode()).isEqualTo(200);
+        assertThat(successEvent.responseTimeMs()).isEqualTo(142L);
+        assertThat(successEvent.errorType()).isNull();
+        assertThat(successEvent.errorMessage()).isNull();
+        assertThat(successEvent.checkedAt()).isEqualTo(checkedAt);
+        assertThat(successEvent.completedAt()).isEqualTo(completedAt);
+
+        CheckResultEvent failureEvent = new CheckResultEvent(
+                executionId,
+                monitorRequestId,
+                false,
+                503,
+                250L,
+                "HTTP_STATUS",
+                "Expected 200 but received 503",
+                checkedAt,
+                completedAt
+        );
+
+        assertThat(failureEvent.isSuccess()).isFalse();
+        assertThat(failureEvent.httpStatusCode()).isEqualTo(503);
+        assertThat(failureEvent.errorType()).isEqualTo("HTTP_STATUS");
+        assertThat(failureEvent.errorMessage()).isEqualTo("Expected 200 but received 503");
+    }
+
+    @Test
+    void notificationEventPreservesIncidentContractFields() {
+        UUID eventId = UUID.randomUUID();
+        UUID incidentId = UUID.randomUUID();
+        UUID monitorRequestId = UUID.randomUUID();
+        UUID userId = UUID.randomUUID();
+        Instant occurredAt = Instant.now();
+
+        NotificationEvent openedEvent = new NotificationEvent(
+                eventId,
+                incidentId,
+                monitorRequestId,
+                userId,
+                "INCIDENT_OPENED",
+                occurredAt,
+                3
+        );
+
+        assertThat(openedEvent.eventId()).isEqualTo(eventId);
+        assertThat(openedEvent.incidentId()).isEqualTo(incidentId);
+        assertThat(openedEvent.monitorRequestId()).isEqualTo(monitorRequestId);
+        assertThat(openedEvent.userId()).isEqualTo(userId);
+        assertThat(openedEvent.notificationType()).isEqualTo("INCIDENT_OPENED");
+        assertThat(openedEvent.occurredAt()).isEqualTo(occurredAt);
+        assertThat(openedEvent.failureCount()).isEqualTo(3);
+
+        NotificationEvent resolvedEvent = new NotificationEvent(
+                UUID.randomUUID(),
+                incidentId,
+                monitorRequestId,
+                userId,
+                "INCIDENT_RESOLVED",
+                occurredAt.plusSeconds(120),
+                4
+        );
+
+        assertThat(resolvedEvent.notificationType()).isEqualTo("INCIDENT_RESOLVED");
+        assertThat(resolvedEvent.failureCount()).isEqualTo(4);
     }
 }

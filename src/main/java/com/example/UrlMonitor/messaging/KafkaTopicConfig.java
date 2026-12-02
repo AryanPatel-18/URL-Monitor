@@ -66,6 +66,14 @@ public class KafkaTopicConfig {
     }
 
     @Bean
+    public NewTopic checksResultsDlqTopic() {
+        return TopicBuilder.name(KafkaTopics.CHECKS_RESULTS_DLQ)
+                .partitions(KafkaTopics.CHECKS_RESULTS_DLQ_PARTITIONS)
+                .replicas(replicationFactor)
+                .build();
+    }
+
+    @Bean
     public NewTopic notificationsTopic() {
         return TopicBuilder.name(KafkaTopics.NOTIFICATIONS)
                 .partitions(KafkaTopics.NOTIFICATIONS_PARTITIONS)

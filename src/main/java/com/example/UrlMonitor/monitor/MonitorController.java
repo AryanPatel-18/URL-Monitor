@@ -1,5 +1,6 @@
 package com.example.UrlMonitor.monitor;
 
+import com.example.UrlMonitor.common.SecurityPrincipalUtils;
 import jakarta.validation.Valid;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
@@ -74,15 +75,7 @@ public class MonitorController {
     }
 
     static UUID extractUserId(Authentication authentication) {
-        if (authentication == null || !authentication.isAuthenticated()
-                || authentication.getName() == null || authentication.getName().isBlank()) {
-            throw new MonitorUnauthenticatedException("Authentication required");
-        }
-        try {
-            return UUID.fromString(authentication.getName());
-        } catch (IllegalArgumentException ex) {
-            throw new MonitorUnauthenticatedException("Authenticated principal is not a valid user UUID");
-        }
+        return SecurityPrincipalUtils.extractUserId(authentication, MonitorUnauthenticatedException::new);
     }
 }
 
