@@ -11,15 +11,23 @@ public final class KafkaTopics {
     /** Scheduled check jobs from scheduler to monitoring workers (key: monitor_request_id). */
     public static final String CHECKS_DUE = "checks.due";
 
+    /** Delayed retry jobs for transient infrastructure failures in monitoring workers (key: monitor_request_id). */
+    public static final String CHECKS_DUE_RETRY = "checks.due.retry";
+
+    /** Dead-letter queue for exhausted retries or poison records from monitoring workers (key: monitor_request_id). */
+    public static final String CHECKS_DUE_DLQ = "checks.due.dlq";
+
     /** Check execution outcomes from monitoring workers to result processor (key: monitor_request_id). */
     public static final String CHECKS_RESULTS = "checks.results";
 
     /** Incident open/recovery notification jobs from result processor to notification workers (key: incident_id). */
     public static final String NOTIFICATIONS = "notifications";
 
-    /** K-1 confirmed initial partition counts. */
+    /** K-1 / K-5 / K-6 confirmed initial partition counts. */
     public static final int MONITOR_CONFIG_EVENTS_PARTITIONS = 3;
     public static final int CHECKS_DUE_PARTITIONS = 6;
+    public static final int CHECKS_DUE_RETRY_PARTITIONS = 3;
+    public static final int CHECKS_DUE_DLQ_PARTITIONS = 3;
     public static final int CHECKS_RESULTS_PARTITIONS = 6;
     public static final int NOTIFICATIONS_PARTITIONS = 3;
 

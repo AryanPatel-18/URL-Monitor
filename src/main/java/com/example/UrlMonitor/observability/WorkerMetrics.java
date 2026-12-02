@@ -24,6 +24,10 @@ public class WorkerMetrics {
     private final Counter networkErrorCounter;
     private final Counter staleJobsDiscardedCounter;
     private final Map<String, Counter> httpStatusClassCounters;
+    private final Map<String, Counter> resultsPublishedCounters;
+    private final Map<String, Counter> retryCounters;
+    private final Map<String, Counter> dlqCounters;
+    private final Map<String, Counter> configCacheCounters;
 
     public WorkerMetrics(MeterRegistry meterRegistry) {
         Gauge.builder("monitor.urls.worker.active.concurrency", activeHttpConcurrency, AtomicInteger::get)
@@ -55,12 +59,52 @@ public class WorkerMetrics {
                 "5xx", statusClassCounter(meterRegistry, "5xx"),
                 "other", statusClassCounter(meterRegistry, "other")
         );
+
+        this.resultsPublishedCounters = Map.of(
+                "success", taggedCounter(meterRegistry, "monitor.urls.worker.results.published",
+                        "Worker check result Kafka publish outcomes", "outcome", "success"),
+                "failure", taggedCounter(meterRegistry, "monitor.urls.worker.results.published",
+                        "Worker check result Kafka publish outcomes", "outcome", "failure")
+        );
+
+        this.retryCounters = Map.of(
+                "enqueued", taggedCounter(meterRegistry, "monitor.urls.worker.retries",
+                        "Worker non-blocking retry topic outcomes", "outcome", "enqueued"),
+                "exhausted", taggedCounter(meterRegistry, "monitor.urls.worker.retries",
+                        "Worker non-blocking retry topic outcomes", "outcome", "exhausted")
+        );
+
+        this.dlqCounters = Map.of(
+                "malformed", taggedCounter(meterRegistry, "monitor.urls.worker.dlq",
+                        "Worker messages routed to checks.due.dlq by reason", "reason", "malformed"),
+                "retry_exhausted", taggedCounter(meterRegistry, "monitor.urls.worker.dlq",
+                        "Worker messages routed to checks.due.dlq by reason", "reason", "retry_exhausted"),
+                "decrypt_error", taggedCounter(meterRegistry, "monitor.urls.worker.dlq",
+                        "Worker messages routed to checks.due.dlq by reason", "reason", "decrypt_error"),
+                "other", taggedCounter(meterRegistry, "monitor.urls.worker.dlq",
+                        "Worker messages routed to checks.due.dlq by reason", "reason", "other")
+        );
+
+        this.configCacheCounters = Map.of(
+                "hit", taggedCounter(meterRegistry, "monitor.urls.worker.config.cache",
+                        "Worker in-memory monitor request config cache outcomes", "outcome", "hit"),
+                "miss", taggedCounter(meterRegistry, "monitor.urls.worker.config.cache",
+                        "Worker in-memory monitor request config cache outcomes", "outcome", "miss"),
+                "invalidated", taggedCounter(meterRegistry, "monitor.urls.worker.config.cache",
+                        "Worker in-memory monitor request config cache outcomes", "outcome", "invalidated")
+        );
     }
 
     private static Counter statusClassCounter(MeterRegistry registry, String statusClass) {
-        return Counter.builder("monitor.urls.worker.http.responses")
-                .description("HTTP response count bucketed by status class")
-                .tag("status_class", statusClass)
+        return taggedCounter(registry, "monitor.urls.worker.http.responses",
+                "HTTP response count bucketed by status class", "status_class", statusClass);
+    }
+
+    private static Counter taggedCounter(MeterRegistry registry, String name, String description,
+                                         String tagKey, String tagValue) {
+        return Counter.builder(name)
+                .description(description)
+                .tag(tagKey, tagValue)
                 .register(registry);
     }
 
@@ -101,6 +145,42 @@ public class WorkerMetrics {
 
     public void incrementStaleJobsDiscarded() {
         staleJobsDiscardedCounter.increment();
+    }
+
+    public void incrementResultsPublishedSuccess() {
+        resultsPublishedCounters.get("success").increment();
+    }
+
+    public void incrementResultsPublishedFailure() {
+        resultsPublishedCounters.get("failure").increment();
+    }
+
+    public void incrementRetryEnqueued() {
+        retryCounters.get("enqueued").increment();
+    }
+
+    public void incrementRetryExhausted() {
+        retryCounters.get("exhausted").increment();
+    }
+
+    public void incrementDlq(String reason) {
+        Counter counter = reason != null ? dlqCounters.get(reason) : null;
+        if (counter == null) {
+            counter = dlqCounters.get("other");
+        }
+        counter.increment();
+    }
+
+    public void incrementConfigCacheHit() {
+        configCacheCounters.get("hit").increment();
+    }
+
+    public void incrementConfigCacheMiss() {
+        configCacheCounters.get("miss").increment();
+    }
+
+    public void incrementConfigCacheInvalidated() {
+        configCacheCounters.get("invalidated").increment();
     }
 
     private static String classifyStatus(int statusCode) {

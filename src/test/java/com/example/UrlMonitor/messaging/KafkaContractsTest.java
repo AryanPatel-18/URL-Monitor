@@ -17,6 +17,8 @@ class KafkaContractsTest {
 
         NewTopic configEvents = config.monitorConfigEventsTopic();
         NewTopic checksDue = config.checksDueTopic();
+        NewTopic checksDueRetry = config.checksDueRetryTopic();
+        NewTopic checksDueDlq = config.checksDueDlqTopic();
         NewTopic checksResults = config.checksResultsTopic();
         NewTopic notifications = config.notificationsTopic();
 
@@ -26,6 +28,14 @@ class KafkaContractsTest {
 
         assertThat(checksDue.name()).isEqualTo(KafkaTopics.CHECKS_DUE);
         assertThat(checksDue.numPartitions()).isEqualTo(6);
+
+        assertThat(checksDueRetry.name()).isEqualTo("checks.due.retry");
+        assertThat(checksDueRetry.numPartitions()).isEqualTo(3);
+        assertThat(checksDueRetry.replicationFactor()).isEqualTo((short) 1);
+
+        assertThat(checksDueDlq.name()).isEqualTo("checks.due.dlq");
+        assertThat(checksDueDlq.numPartitions()).isEqualTo(3);
+        assertThat(checksDueDlq.replicationFactor()).isEqualTo((short) 1);
 
         assertThat(checksResults.name()).isEqualTo(KafkaTopics.CHECKS_RESULTS);
         assertThat(checksResults.numPartitions()).isEqualTo(6);

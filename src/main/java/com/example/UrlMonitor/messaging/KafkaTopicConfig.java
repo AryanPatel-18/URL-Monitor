@@ -42,6 +42,22 @@ public class KafkaTopicConfig {
     }
 
     @Bean
+    public NewTopic checksDueRetryTopic() {
+        return TopicBuilder.name(KafkaTopics.CHECKS_DUE_RETRY)
+                .partitions(KafkaTopics.CHECKS_DUE_RETRY_PARTITIONS)
+                .replicas(replicationFactor)
+                .build();
+    }
+
+    @Bean
+    public NewTopic checksDueDlqTopic() {
+        return TopicBuilder.name(KafkaTopics.CHECKS_DUE_DLQ)
+                .partitions(KafkaTopics.CHECKS_DUE_DLQ_PARTITIONS)
+                .replicas(replicationFactor)
+                .build();
+    }
+
+    @Bean
     public NewTopic checksResultsTopic() {
         return TopicBuilder.name(KafkaTopics.CHECKS_RESULTS)
                 .partitions(KafkaTopics.CHECKS_RESULTS_PARTITIONS)

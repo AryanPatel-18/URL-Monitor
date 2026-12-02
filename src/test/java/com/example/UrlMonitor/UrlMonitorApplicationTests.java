@@ -1,6 +1,7 @@
 package com.example.UrlMonitor;
 
 import com.example.UrlMonitor.common.ProcessRoleProperties;
+import com.example.UrlMonitor.messaging.KafkaTopics;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,6 +27,16 @@ class UrlMonitorApplicationTests {
 	void contextLoads() {
 		assertThat(processRoleProperties.getActive()).isEqualTo(ProcessRoleProperties.Role.ALL);
 		Map<String, NewTopic> topics = applicationContext.getBeansOfType(NewTopic.class);
-		assertThat(topics).hasSize(4);
+		assertThat(topics).hasSize(6);
+		assertThat(topics.values())
+				.extracting(NewTopic::name)
+				.containsExactlyInAnyOrder(
+						KafkaTopics.MONITOR_CONFIG_EVENTS,
+						KafkaTopics.CHECKS_DUE,
+						KafkaTopics.CHECKS_DUE_RETRY,
+						KafkaTopics.CHECKS_DUE_DLQ,
+						KafkaTopics.CHECKS_RESULTS,
+						KafkaTopics.NOTIFICATIONS
+				);
 	}
 }

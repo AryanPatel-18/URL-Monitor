@@ -2,6 +2,7 @@ package com.example.UrlMonitor.monitor;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
@@ -29,4 +30,27 @@ public interface MonitorRequestRepository extends JpaRepository<MonitorRequest, 
             JOIN Monitor m ON mr.monitorId = m.id
             """)
     List<MonitorRequestScheduleSnapshot> findAllScheduleSnapshots();
+
+    @Query("""
+            select new com.example.UrlMonitor.monitor.MonitorExecutionTarget(
+                mr.id,
+                mr.monitorId,
+                m.url,
+                mr.path,
+                mr.requestMethod,
+                mr.intervalSeconds,
+                mr.timeoutMs,
+                mr.expectedStatusCode,
+                mr.expectedResponseTimeMs,
+                mr.requestConfig,
+                mr.version,
+                m.active,
+                mr.active,
+                m.updatedAt
+            )
+            from MonitorRequest mr
+            join Monitor m on mr.monitorId = m.id
+            where mr.id = :monitorRequestId
+            """)
+    Optional<MonitorExecutionTarget> findExecutionTargetById(@Param("monitorRequestId") UUID monitorRequestId);
 }
