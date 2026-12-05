@@ -24,6 +24,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -118,6 +119,26 @@ class WorkerPipelineIntegrationTests {
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
+    private final List<UUID> trackedUserIds = new ArrayList<>();
+    private final List<UUID> trackedRequestIds = new ArrayList<>();
+
+    @AfterEach
+    void tearDownTrackedTestData() {
+        if (trackedRequestIds.isEmpty() && trackedUserIds.isEmpty()) {
+            return;
+        }
+        for (UUID reqId : new ArrayList<>(trackedRequestIds)) {
+            workerConfigCache.invalidate(reqId);
+            jdbcTemplate.update("DELETE FROM outbox_events WHERE aggregate_id = ?", reqId);
+        }
+        for (UUID uid : new ArrayList<>(trackedUserIds)) {
+            cleanupTestData(uid, List.of());
+        }
+        trackedRequestIds.clear();
+        trackedUserIds.clear();
+        resyncCoordinatorToCurrentTime();
+    }
+
     @DynamicPropertySource
     static void registerDotEnvFallbackProperties(DynamicPropertyRegistry registry) throws IOException {
         Path envPath = Files.exists(Path.of(".env"))
@@ -134,7 +155,9 @@ class WorkerPipelineIntegrationTests {
                     continue;
                 }
                 String key = line.substring(0, eqIdx).trim();
-                if ("SERVER_PORT".equals(key) || "SPRING_PROFILES_ACTIVE".equals(key)) {
+                if ("SERVER_PORT".equals(key)
+                        || "SPRING_PROFILES_ACTIVE".equals(key)
+                        || key.startsWith("MAIL_")) {
                     continue;
                 }
                 String value = stripQuotes(line.substring(eqIdx + 1).trim());
@@ -143,6 +166,13 @@ class WorkerPipelineIntegrationTests {
                 }
             }
         }
+        // Keep automated integration tests on LoggingEmailVerificationSender so real SMTP never mails synthetic test addresses
+        registry.add("spring.mail.host", () -> "");
+        registry.add("spring.mail.username", () -> "");
+        registry.add("spring.mail.password", () -> "");
+        registry.add("MAIL_USERNAME", () -> "");
+        registry.add("MAIL_PASSWORD", () -> "");
+        registry.add("management.health.mail.enabled", () -> "false");
         registry.add("monitor.outbox.poll-interval-ms", () -> "200");
     }
 
@@ -547,6 +577,162 @@ class WorkerPipelineIntegrationTests {
             assertThat(dlqCount("decrypt_error")).isGreaterThanOrEqualTo(baselineDlqDecrypt + 1.0);
         } finally {
             cleanupTestData(userId, createdRequestIds);
+        }
+    }
+
+    @Test
+    void scheduledWorkerMergesDefaultRequestConfigScrubsSecretsAndRoutesKeyVersion99DefaultsToDlq() throws Exception {
+        try (KafkaConsumer<String, String> resultsConsumer =
+                     createTopicConsumerAtEnd(KafkaTopics.CHECKS_RESULTS, KafkaTopics.CHECKS_RESULTS_PARTITIONS);
+             KafkaConsumer<String, String> dlqConsumer =
+                     createTopicConsumerAtEnd(KafkaTopics.CHECKS_DUE_DLQ, KafkaTopics.CHECKS_DUE_DLQ_PARTITIONS)) {
+            assertThat(workerLifecycle.isRunning()).isTrue();
+
+            UserSession session = registerVerifyAndLogin(
+                    "worker-it-defaults-" + UUID.randomUUID() + "@example.com");
+            trackedUserIds.add(session.userId());
+
+            String defaultHeaderSecret = "Bearer default-header-secret-2026";
+            String defaultApiKeySecret = "default-query-apikey-secret-2026";
+
+            // Part A: Non-SSRF-blocked public IP literal (93.184.216.34) with encrypted defaultRequestConfig
+            // and child inheritsMonitorDefaults=true + omitted requestConfig proceeds past SsrfValidator into
+            // RequestConfigMerger.merge + decryptForExecution + collectSecrets.
+            double baselineApplied = configEventAppliedCount();
+            Map<String, Object> createMonitorPayload = new HashMap<>();
+            createMonitorPayload.put("name", "Worker Defaults Public IP Monitor");
+            createMonitorPayload.put("url", "https://93.184.216.34");
+            createMonitorPayload.put("isActive", true);
+            createMonitorPayload.put("defaultTimeoutMs", 1500);
+            createMonitorPayload.put("defaultRequestConfig", Map.of(
+                    "schemaVersion", 1,
+                    "headers", List.of(
+                            Map.of("name", "Authorization", "value", defaultHeaderSecret, "isSecret", true)
+                    ),
+                    "auth", Map.of(
+                            "type", "API_KEY",
+                            "apiKeyName", "api_key",
+                            "apiKeyIn", "QUERY",
+                            "apiKeyValue", defaultApiKeySecret
+                    )
+            ));
+            createMonitorPayload.put("endpoints", List.of(Map.of(
+                    "name", "Inherited Defaults Check",
+                    "path", "/health",
+                    "requestMethod", "GET",
+                    "intervalSeconds", 60,
+                    "timeoutMs", 1500,
+                    "expectedStatusCode", 200,
+                    "isActive", true,
+                    "inheritsMonitorDefaults", true
+            )));
+
+            HttpResponse<String> createResp = send("POST", "/api/v1/monitors", createMonitorPayload, session.jwt());
+            assertThat(createResp.statusCode()).isEqualTo(201);
+            JsonNode createdMonitorJson = objectMapper.readTree(createResp.body());
+            JsonNode createdEndpointJson = createdMonitorJson.path("endpoints").get(0);
+            UUID requestId = UUID.fromString(createdEndpointJson.path("id").asString());
+            Instant scheduleAnchorAt = Instant.parse(createdEndpointJson.path("scheduleAnchorAt").asString());
+            trackedRequestIds.add(requestId);
+
+            awaitOutboxPublished(requestId, 1L);
+            awaitCondition(
+                    () -> configEventAppliedCount() >= baselineApplied + 1.0,
+                    "ConfigEventConsumer did not apply inline REQUEST_CREATED in time"
+            );
+
+            Instant expectedScheduledAt = scheduleAnchorAt.plusSeconds(60);
+            Instant tickInstant = Instant.ofEpochSecond(
+                    ScheduleCalculator.wheelTargetEpochSecond(expectedScheduledAt));
+            schedulerCoordinator.tick(tickInstant);
+
+            List<ConsumerRecord<String, String>> resultRecords = pollRecordsByKey(
+                    resultsConsumer, Set.of(requestId.toString()), 1, Duration.ofSeconds(25));
+            assertThat(resultRecords).hasSize(1);
+
+            CheckResultEvent result = objectMapper.readValue(
+                    resultRecords.getFirst().value(), CheckResultEvent.class);
+            assertThat(result.executionId())
+                    .isEqualTo(ScheduleCalculator.executionId(requestId, expectedScheduledAt));
+            assertThat(result.monitorRequestId()).isEqualTo(requestId);
+            assertThat(result.checkedAt()).isEqualTo(expectedScheduledAt);
+            assertThat(result.completedAt()).isNotNull();
+            assertThat(result.errorType()).isNotEqualTo("SSRF_BLOCKED");
+            if (result.errorMessage() != null) {
+                assertThat(result.errorMessage())
+                        .doesNotContain(defaultHeaderSecret, defaultApiKeySecret);
+            }
+
+            // Part B: keyVersion=99 in monitors.default_request_config routes to checks.due.dlq with decrypt_error
+            Map<String, Object> dlqMonitorPayload = Map.of(
+                    "name", "Worker Defaults Decrypt Error Monitor",
+                    "url", "https://93.184.216.34",
+                    "isActive", true,
+                    "defaultTimeoutMs", 1500,
+                    "endpoints", List.of(Map.of(
+                            "name", "Decrypt Defaults Error Check",
+                            "path", "/defaults-decrypt-fail",
+                            "requestMethod", "GET",
+                            "intervalSeconds", 60,
+                            "timeoutMs", 1500,
+                            "expectedStatusCode", 200,
+                            "isActive", true,
+                            "inheritsMonitorDefaults", true
+                    ))
+            );
+            HttpResponse<String> dlqMonitorResp = send("POST", "/api/v1/monitors", dlqMonitorPayload, session.jwt());
+            assertThat(dlqMonitorResp.statusCode()).isEqualTo(201);
+            JsonNode dlqMonitorJson = objectMapper.readTree(dlqMonitorResp.body());
+            UUID dlqMonitorId = UUID.fromString(dlqMonitorJson.path("id").asString());
+            UUID dlqRequestId = UUID.fromString(dlqMonitorJson.path("endpoints").get(0).path("id").asString());
+            trackedRequestIds.add(dlqRequestId);
+            awaitOutboxPublished(dlqRequestId, 1L);
+
+            String unknownKeyDefaultsJson = """
+                    {
+                      "schemaVersion": 1,
+                      "headers": [
+                        {
+                          "name": "Authorization",
+                          "isSecret": true,
+                          "encryptedValue": {
+                            "keyVersion": 99,
+                            "iv": "AAAAAAAAAAAAAAAA",
+                            "ciphertext": "AAAAAAAAAAAAAAAAAAAAAA=="
+                          }
+                        }
+                      ]
+                    }
+                    """;
+            jdbcTemplate.update(
+                    "UPDATE monitors SET default_request_config = ?::jsonb WHERE id = ?",
+                    unknownKeyDefaultsJson,
+                    dlqMonitorId
+            );
+            workerConfigCache.invalidate(dlqRequestId);
+
+            double baselineDlqDecrypt = dlqCount("decrypt_error");
+            CheckDueEvent decryptDefaultsEvent = new CheckDueEvent(
+                    UUID.randomUUID(),
+                    dlqRequestId,
+                    Instant.now().truncatedTo(ChronoUnit.SECONDS),
+                    1500,
+                    1L
+            );
+            kafkaTemplate.send(
+                    KafkaTopics.CHECKS_DUE,
+                    dlqRequestId.toString(),
+                    objectMapper.writeValueAsString(decryptDefaultsEvent)
+            ).get(10, TimeUnit.SECONDS);
+
+            List<ConsumerRecord<String, String>> decryptDlqRecords = pollRecordsByKey(
+                    dlqConsumer, Set.of(dlqRequestId.toString()), 1, Duration.ofSeconds(20));
+            assertThat(decryptDlqRecords).hasSize(1);
+            ConsumerRecord<String, String> decryptDlq = decryptDlqRecords.getFirst();
+            assertThat(headerValue(decryptDlq, CheckResultProducer.HEADER_DLQ_REASON)).isEqualTo("decrypt_error");
+            assertThat(headerValue(decryptDlq, CheckResultProducer.HEADER_DLQ_ORIGINAL_TOPIC))
+                    .isEqualTo(KafkaTopics.CHECKS_DUE);
+            assertThat(dlqCount("decrypt_error")).isGreaterThanOrEqualTo(baselineDlqDecrypt + 1.0);
         }
     }
 

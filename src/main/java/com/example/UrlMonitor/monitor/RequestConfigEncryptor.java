@@ -12,6 +12,15 @@ public interface RequestConfigEncryptor {
 
     RequestConfig encryptForStorage(RequestConfigInput input);
 
+    RequestConfig encryptForUpdate(
+            RequestConfigInput input,
+            RequestConfig existingStored,
+            RequestConfig inheritedDefaults);
+
+    RequestConfig encryptForMonitorDefaults(
+            RequestConfigInput input,
+            RequestConfig existingDefaults);
+
     DecryptedRequestConfig decryptForExecution(RequestConfig stored);
 
     RequestConfigView redactForApi(RequestConfig stored);

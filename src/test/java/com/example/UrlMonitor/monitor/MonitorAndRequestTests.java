@@ -28,10 +28,13 @@ import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +45,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -293,6 +297,8 @@ class MonitorAndRequestTests {
         private MonitorRepository monitorRepository;
         private MonitorRequestRepository monitorRequestRepository;
         private OutboxEventRepository outboxEventRepository;
+        private AesGcmRequestConfigEncryptor encryptor;
+        private MonitorProperties monitorProperties;
         private MutableClock clock;
         private MonitorService monitorService;
 
@@ -301,8 +307,35 @@ class MonitorAndRequestTests {
             monitorRepository = mock(MonitorRepository.class);
             monitorRequestRepository = mock(MonitorRequestRepository.class);
             outboxEventRepository = mock(OutboxEventRepository.class);
+            encryptor = new AesGcmRequestConfigEncryptor(1, "1:" + KEY_V1);
+            monitorProperties = new MonitorProperties();
             clock = new MutableClock(Instant.parse("2026-11-28T22:00:00Z"));
-            monitorService = new MonitorService(monitorRepository, monitorRequestRepository, outboxEventRepository, clock);
+            monitorService = new MonitorService(
+                    monitorRepository,
+                    monitorRequestRepository,
+                    outboxEventRepository,
+                    encryptor,
+                    monitorProperties,
+                    clock);
+        }
+
+        @Test
+        void singleAutowiredConstructorAndLegacyDelegationArePreserved() {
+            List<Constructor<?>> autowiredMonitorCtors = Arrays.stream(MonitorService.class.getConstructors())
+                    .filter(c -> c.isAnnotationPresent(Autowired.class))
+                    .toList();
+            assertThat(autowiredMonitorCtors).hasSize(1);
+            assertThat(autowiredMonitorCtors.getFirst().getParameterCount()).isEqualTo(5);
+
+            List<Constructor<?>> autowiredRequestCtors = Arrays.stream(MonitorRequestService.class.getConstructors())
+                    .filter(c -> c.isAnnotationPresent(Autowired.class))
+                    .toList();
+            assertThat(autowiredRequestCtors).hasSize(1);
+            assertThat(autowiredRequestCtors.getFirst().getParameterCount()).isEqualTo(5);
+
+            MonitorService legacy = new MonitorService(
+                    monitorRepository, monitorRequestRepository, outboxEventRepository, clock);
+            assertThat(legacy).isNotNull();
         }
 
         @Test
@@ -311,7 +344,7 @@ class MonitorAndRequestTests {
             UUID otherUserId = UUID.randomUUID();
             UUID monitorId = UUID.randomUUID();
 
-            when(monitorRepository.save(any(Monitor.class))).thenAnswer(inv -> {
+            when(monitorRepository.saveAndFlush(any(Monitor.class))).thenAnswer(inv -> {
                 Monitor m = inv.getArgument(0);
                 m.setId(monitorId);
                 m.setCreatedAt(clock.instant());
@@ -374,7 +407,7 @@ class MonitorAndRequestTests {
                         .isInstanceOf(MonitorValidationException.class);
             }
 
-            when(monitorRepository.save(any(Monitor.class))).thenAnswer(inv -> {
+            when(monitorRepository.saveAndFlush(any(Monitor.class))).thenAnswer(inv -> {
                 Monitor m = inv.getArgument(0);
                 m.setId(UUID.randomUUID());
                 return m;
@@ -475,6 +508,367 @@ class MonitorAndRequestTests {
             assertThat(events.get(1).getPayload().eventType()).isEqualTo(MonitorConfigEventType.REQUEST_DELETED);
             assertThat(events.get(1).getPayload().version()).isEqualTo(6L);
         }
+
+        @Test
+        void createMonitorWithDefaultsAndInlineEndpointsPersistsAtomicallyAndListMonitorsBatchLoadsChildren() {
+            UUID ownerId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+            Instant createdAt = clock.instant();
+
+            when(monitorRepository.saveAndFlush(any(Monitor.class))).thenAnswer(inv -> {
+                Monitor m = inv.getArgument(0);
+                m.setId(monitorId);
+                m.setCreatedAt(createdAt);
+                m.setUpdatedAt(createdAt);
+                return m;
+            });
+            when(monitorRequestRepository.saveAllAndFlush(anyList())).thenAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                List<MonitorRequest> list = (List<MonitorRequest>) inv.getArgument(0);
+                for (MonitorRequest req : list) {
+                    req.setId(UUID.randomUUID());
+                    req.setCreatedAt(createdAt);
+                    req.setUpdatedAt(createdAt);
+                }
+                return list;
+            });
+
+            RequestConfigInput defaultConfig = new RequestConfigInput(
+                    1,
+                    List.of(new RequestConfigInput.HeaderInput("X-Tenant", "acme", false)),
+                    null,
+                    new RequestConfigInput.AuthInput(RequestConfig.AuthType.BEARER, "default-bearer-secret", null, null, null, null, null),
+                    null
+            );
+
+            CreateMonitorRequestDto inheritedEndpoint = new CreateMonitorRequestDto(
+                    "Health", "/health", "GET", null, null, 200, null, 3, 2, null, true, null);
+            CreateMonitorRequestDto explicitIntervalEndpoint = new CreateMonitorRequestDto(
+                    "Metrics", "metrics", "GET", 180, 4000, 200, null, 3, 2, null, true, null);
+            CreateMonitorRequestDto optedOutEndpoint = new CreateMonitorRequestDto(
+                    "Public", "/public", "HEAD", null, null, 200, null, 3, 2, null, true, false);
+
+            MonitorResponse response = monitorService.createMonitor(
+                    ownerId,
+                    new CreateMonitorRequest(
+                            "Fleet API",
+                            "https://fleet.example.com",
+                            true,
+                            120,
+                            3500,
+                            defaultConfig,
+                            true,
+                            List.of(inheritedEndpoint, explicitIntervalEndpoint, optedOutEndpoint)
+                    )
+            );
+
+            assertThat(response.id()).isEqualTo(monitorId);
+            assertThat(response.defaultIntervalSeconds()).isEqualTo(120);
+            assertThat(response.defaultTimeoutMs()).isEqualTo(3500);
+            assertThat(response.syncScheduleAnchor()).isTrue();
+            assertThat(response.sharedAnchorAt()).isEqualTo(createdAt);
+            assertThat(response.defaultRequestConfig().auth().maskedCredential()).isEqualTo(RequestConfigView.REDACTED_VALUE);
+            assertThat(response.endpoints()).hasSize(3);
+
+            // Child 1: omitted interval/timeout + omitted inheritsMonitorDefaults -> all 3 flags true
+            MonitorRequestResponse ep1 = response.endpoints().get(0);
+            assertThat(ep1.intervalSeconds()).isEqualTo(120);
+            assertThat(ep1.timeoutMs()).isEqualTo(3500);
+            assertThat(ep1.inheritsMonitorDefaults()).isTrue();
+            assertThat(ep1.inheritsDefaultInterval()).isTrue();
+            assertThat(ep1.inheritsDefaultTimeout()).isTrue();
+            assertThat(ep1.scheduleAnchorAt()).isEqualTo(createdAt);
+            assertThat(ep1.requestConfig().headers()).extracting(RequestConfigView.HeaderView::name).containsExactly("X-Tenant");
+            assertThat(ep1.requestConfig().auth().type()).isEqualTo(RequestConfig.AuthType.BEARER);
+            assertThat(ep1.requestConfig().auth().maskedCredential()).isEqualTo(RequestConfigView.REDACTED_VALUE);
+
+            // Child 2: explicit interval/timeout + omitted inheritsMonitorDefaults -> inheritsMonitorDefaults=true (Option A)
+            MonitorRequestResponse ep2 = response.endpoints().get(1);
+            assertThat(ep2.path()).isEqualTo("/metrics");
+            assertThat(ep2.intervalSeconds()).isEqualTo(180);
+            assertThat(ep2.timeoutMs()).isEqualTo(4000);
+            assertThat(ep2.inheritsMonitorDefaults()).isTrue();
+            assertThat(ep2.inheritsDefaultInterval()).isFalse();
+            assertThat(ep2.inheritsDefaultTimeout()).isFalse();
+            assertThat(ep2.scheduleAnchorAt()).isEqualTo(createdAt);
+
+            // Child 3: explicit inheritsMonitorDefaults=false -> all 3 flags false, fallback 60/5000, no default headers/auth
+            MonitorRequestResponse ep3 = response.endpoints().get(2);
+            assertThat(ep3.intervalSeconds()).isEqualTo(60);
+            assertThat(ep3.timeoutMs()).isEqualTo(5000);
+            assertThat(ep3.inheritsMonitorDefaults()).isFalse();
+            assertThat(ep3.inheritsDefaultInterval()).isFalse();
+            assertThat(ep3.inheritsDefaultTimeout()).isFalse();
+            assertThat(ep3.requestConfig()).isNull();
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<OutboxEvent>> outboxCaptor = ArgumentCaptor.forClass(List.class);
+            verify(outboxEventRepository).saveAll(outboxCaptor.capture());
+            assertThat(outboxCaptor.getValue()).hasSize(3);
+            assertThat(outboxCaptor.getValue())
+                    .allSatisfy(evt -> assertThat(evt.getPayload().eventType()).isEqualTo(MonitorConfigEventType.REQUEST_CREATED));
+
+            // Cap & duplicate (path, method) validation on createMonitor
+            List<CreateMonitorRequestDto> overCap = new ArrayList<>();
+            for (int i = 0; i < 21; i++) {
+                overCap.add(new CreateMonitorRequestDto("E" + i, "/e" + i, "GET", null, null, 200, null, 3, 2, null, true));
+            }
+            assertThatThrownBy(() -> monitorService.createMonitor(
+                    ownerId,
+                    new CreateMonitorRequest("Too Many", "https://fleet.example.com", true, null, null, null, null, overCap)))
+                    .isInstanceOf(RequestLimitExceededException.class);
+
+            assertThatThrownBy(() -> monitorService.createMonitor(
+                    ownerId,
+                    new CreateMonitorRequest(
+                            "Duplicate",
+                            "https://fleet.example.com",
+                            true,
+                            null,
+                            null,
+                            null,
+                            null,
+                            List.of(
+                                    new CreateMonitorRequestDto("A", "health", null, null, null, null, null, null, null, null, true),
+                                    new CreateMonitorRequestDto("B", "/health", "get", null, null, null, null, null, null, null, true)
+                            ))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Duplicate endpoint");
+
+            // listMonitors skips batch query when empty, and batch-loads when non-empty
+            when(monitorRepository.findAllByUserIdOrderByCreatedAtDesc(ownerId)).thenReturn(List.of());
+            assertThat(monitorService.listMonitors(ownerId)).isEmpty();
+            verify(monitorRequestRepository, never()).findAllByMonitorIdInOrderByCreatedAtAsc(any());
+
+            Monitor m1 = new Monitor(ownerId, "M1", "https://m1.example.com", true);
+            m1.setId(monitorId);
+            MonitorRequest c1 = buildRequest(monitorId, "Check 1", true, 1L, createdAt);
+            when(monitorRepository.findAllByUserIdOrderByCreatedAtDesc(ownerId)).thenReturn(List.of(m1));
+            when(monitorRequestRepository.findAllByMonitorIdInOrderByCreatedAtAsc(List.of(monitorId)))
+                    .thenReturn(List.of(c1));
+
+            List<MonitorResponse> listed = monitorService.listMonitors(ownerId);
+            assertThat(listed).hasSize(1);
+            assertThat(listed.getFirst().endpoints()).hasSize(1);
+            assertThat(listed.getFirst().endpoints().getFirst().name()).isEqualTo("Check 1");
+            verify(monitorRequestRepository).findAllByMonitorIdInOrderByCreatedAtAsc(List.of(monitorId));
+        }
+
+        @Test
+        void updateMonitorPerformsNonDestructiveUpsertValidationAndSingleBumpConsolidatedOutbox() {
+            UUID ownerId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+            Instant t0 = clock.instant();
+            Monitor monitor = new Monitor(ownerId, "API", "https://api.example.com", true);
+            monitor.setId(monitorId);
+            monitor.setDefaultIntervalSeconds(60);
+            monitor.setDefaultTimeoutMs(5000);
+
+            MonitorRequest child1 = buildRequest(monitorId, "Health", true, 1L, t0);
+            child1.setPath("/health");
+            child1.setInheritsMonitorDefaults(true);
+            child1.setInheritsDefaultInterval(true);
+            child1.setInheritsDefaultTimeout(true);
+
+            MonitorRequest child2Omitted = buildRequest(monitorId, "Status", true, 2L, t0);
+            child2Omitted.setPath("/status");
+            child2Omitted.setInheritsMonitorDefaults(false);
+
+            when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(monitor));
+            when(monitorRepository.save(any(Monitor.class))).thenAnswer(inv -> inv.getArgument(0));
+            when(monitorRequestRepository.findAllByMonitorIdOrderByCreatedAtAsc(monitorId))
+                    .thenReturn(List.of(child1, child2Omitted));
+            when(monitorRequestRepository.saveAllAndFlush(anyList())).thenAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                List<MonitorRequest> list = (List<MonitorRequest>) inv.getArgument(0);
+                for (MonitorRequest req : list) {
+                    req.setId(UUID.randomUUID());
+                    req.setCreatedAt(clock.instant());
+                    req.setUpdatedAt(clock.instant());
+                }
+                return list;
+            });
+
+            // 1. Reject duplicate id (422)
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null, null, null, null, null,
+                            List.of(
+                                    new UpsertMonitorEndpointDto(child1.getId(), "A", null, null, null, null, null, null, null, null, null, null, null),
+                                    new UpsertMonitorEndpointDto(child1.getId(), "B", null, null, null, null, null, null, null, null, null, null, null)
+                            ))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Duplicate endpoint id");
+
+            // 2. Reject cross-monitor / unknown id (404)
+            UUID foreignId = UUID.randomUUID();
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null, null, null, null, null,
+                            List.of(new UpsertMonitorEndpointDto(foreignId, "Foreign", null, null, null, null, null, null, null, null, null, null, null)))))
+                    .isInstanceOf(MonitorNotFoundException.class);
+
+            // 3. Reject missing-id duplicate (path, method) (422)
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null, null, null, null, null,
+                            List.of(new UpsertMonitorEndpointDto(null, "Dup", "health", "get", null, null, null, null, null, null, null, null, null)))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Duplicate endpoint");
+
+            // 4. Reject cap overflow (> maxRequestsPerMonitor) (409)
+            monitorProperties.setMaxRequestsPerMonitor(2);
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null, null, null, null, null,
+                            List.of(new UpsertMonitorEndpointDto(null, "Third", "/third", "GET", null, null, null, null, null, null, null, null, null)))))
+                    .isInstanceOf(RequestLimitExceededException.class);
+            monitorProperties.setMaxRequestsPerMonitor(20);
+
+            // 5. Reject merged header count > 50 (422)
+            List<RequestConfigInput.HeaderInput> fiftyOneHeaders = new ArrayList<>();
+            for (int i = 0; i < 50; i++) {
+                fiftyOneHeaders.add(new RequestConfigInput.HeaderInput("X-Def-" + i, "v", false));
+            }
+            child1.setRequestConfig(encryptor.encryptForStorage(new RequestConfigInput(
+                    1, List.of(new RequestConfigInput.HeaderInput("X-Child-Only", "c", false)), null, null, null)));
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null,
+                            new RequestConfigInput(1, fiftyOneHeaders, null, null, null),
+                            null, null, null, null)))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Too many headers");
+            child1.setRequestConfig(null);
+
+            // 6. Simultaneous parent pause + defaultIntervalSeconds=180 + defaultRequestConfig + endpoints[] upsert (1 update + 1 create)
+            clock.advanceSeconds(120);
+            Instant t1 = clock.instant();
+            MonitorResponse updated = monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null,
+                            null,
+                            false,
+                            180,
+                            3000,
+                            new RequestConfigInput(
+                                    1,
+                                    List.of(new RequestConfigInput.HeaderInput("X-Env", "prod", false)),
+                                    null,
+                                    null,
+                                    null),
+                            true,
+                            null,
+                            null,
+                            List.of(
+                                    new UpsertMonitorEndpointDto(
+                                            child1.getId(), "Health v2", "/healthz", "HEAD", null, null, null, null, null, null, null, null, null),
+                                    new UpsertMonitorEndpointDto(
+                                            null, "Ready", "/ready", "GET", null, null, 200, null, 3, 2, null, true, null)
+                            )
+                    )
+            );
+
+            // child1 got AT MOST ONE version++ (1 -> 2), child2Omitted aligned anchor via syncScheduleAnchor=true (2 -> 3)
+            assertThat(child1.getVersion()).isEqualTo(2L);
+            assertThat(child1.getIntervalSeconds()).isEqualTo(180);
+            assertThat(child1.getTimeoutMs()).isEqualTo(3000);
+            assertThat(child1.getScheduleAnchorAt()).isEqualTo(t1);
+            assertThat(child2Omitted.getVersion()).isEqualTo(3L);
+            assertThat(child2Omitted.getIntervalSeconds()).isEqualTo(60);
+            assertThat(child2Omitted.getScheduleAnchorAt()).isEqualTo(t1);
+            assertThat(updated.sharedAnchorAt()).isEqualTo(t1);
+            assertThat(updated.endpoints()).hasSize(3);
+
+            @SuppressWarnings("unchecked")
+            ArgumentCaptor<List<OutboxEvent>> outboxCaptor = ArgumentCaptor.forClass(List.class);
+            verify(outboxEventRepository).saveAll(outboxCaptor.capture());
+            // 1 event for child1 (REQUEST_PAUSED), 1 for child2Omitted (REQUEST_PAUSED), 1 for created "Ready" (REQUEST_CREATED)
+            assertThat(outboxCaptor.getValue()).hasSize(3);
+            assertThat(outboxCaptor.getValue().stream().map(e -> e.getPayload().eventType()).toList())
+                    .containsExactlyInAnyOrder(
+                            MonitorConfigEventType.REQUEST_PAUSED,
+                            MonitorConfigEventType.REQUEST_PAUSED,
+                            MonitorConfigEventType.REQUEST_CREATED);
+
+            // 7. Clear defaultIntervalSeconds & defaultTimeoutMs -> inheriting child1 resets to 60 / 5000
+            clock.advanceSeconds(60);
+            monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(null, null, null, null, null, null, null, true, true, null));
+
+            assertThat(monitor.getDefaultIntervalSeconds()).isNull();
+            assertThat(monitor.getDefaultTimeoutMs()).isNull();
+            assertThat(child1.getIntervalSeconds()).isEqualTo(60);
+            assertThat(child1.getTimeoutMs()).isEqualTo(5000);
+            assertThat(child1.getVersion()).isEqualTo(3L);
+            // syncScheduleAnchor is still true, so interval change pins to sharedAnchorAt (t1)
+            assertThat(child1.getScheduleAnchorAt()).isEqualTo(t1);
+        }
+
+        @Test
+        void rejectsNullEndpointItemsInCreateAndUpdateAndNormalizesLegacyRelativePathsOnDuplicateCheck() {
+            UUID ownerId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+
+            assertThatThrownBy(() -> monitorService.createMonitor(
+                    ownerId,
+                    new CreateMonitorRequest(
+                            "Null Endpoint",
+                            "https://api.example.com",
+                            true,
+                            null,
+                            null,
+                            null,
+                            null,
+                            Arrays.asList((CreateMonitorRequestDto) null))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessage("Endpoint item must not be null");
+
+            Monitor monitor = new Monitor(ownerId, "API", "https://api.example.com", true);
+            monitor.setId(monitorId);
+            MonitorRequest legacyRelativeChild = buildRequest(monitorId, "Legacy", true, 1L, clock.instant());
+            legacyRelativeChild.setPath("health");
+            legacyRelativeChild.setRequestMethod("get");
+
+            when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(monitor));
+            when(monitorRepository.save(any(Monitor.class))).thenAnswer(inv -> inv.getArgument(0));
+            when(monitorRequestRepository.findAllByMonitorIdOrderByCreatedAtAsc(monitorId))
+                    .thenReturn(List.of(legacyRelativeChild));
+
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null, null, null, null, null,
+                            Arrays.asList((UpsertMonitorEndpointDto) null))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessage("Endpoint item must not be null");
+
+            assertThatThrownBy(() -> monitorService.updateMonitor(
+                    ownerId,
+                    monitorId,
+                    new UpdateMonitorRequest(
+                            null, null, null, null, null, null, null, null, null,
+                            List.of(new UpsertMonitorEndpointDto(
+                                    null, "Dup Slash", "/health", "GET",
+                                    null, null, null, null, null, null, null, null, null)))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Duplicate endpoint");
+        }
     }
 
     @Nested
@@ -562,21 +956,33 @@ class MonitorAndRequestTests {
         }
 
         @Test
-        void enforcesMaximumFiveRequestsPerMonitorAndRejectsUnsupportedMethodsAndUrlsInPath() {
+        void enforcesConfigurableTwentyRequestCapCustomCapAndRejectsUnsupportedMethodsAndUrlsInPath() {
             UUID userId = UUID.randomUUID();
             UUID monitorId = UUID.randomUUID();
             Monitor monitor = new Monitor(userId, "API", "https://api.example.com", true);
             monitor.setId(monitorId);
 
             when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(monitor));
-            when(monitorRequestRepository.countByMonitorId(monitorId)).thenReturn(5L);
+            when(monitorRequestRepository.countByMonitorId(monitorId)).thenReturn(20L);
 
             assertThatThrownBy(() -> service.createRequest(
                     userId,
                     monitorId,
-                    new CreateMonitorRequestDto("Sixth", "/sixth", "GET", 60, 5000, 200, null, 3, 2, null, true)))
+                    new CreateMonitorRequestDto("TwentyFirst", "/twenty-first", "GET", 60, 5000, 200, null, 3, 2, null, true)))
                     .isInstanceOf(RequestLimitExceededException.class)
-                    .hasMessageContaining("maximum of 5");
+                    .hasMessageContaining("maximum of 20");
+
+            MonitorProperties customProps = new MonitorProperties();
+            customProps.setMaxRequestsPerMonitor(3);
+            MonitorRequestService customCapService = new MonitorRequestService(
+                    monitorRepository, monitorRequestRepository, outboxEventRepository, encryptor, customProps, clock);
+            when(monitorRequestRepository.countByMonitorId(monitorId)).thenReturn(3L);
+            assertThatThrownBy(() -> customCapService.createRequest(
+                    userId,
+                    monitorId,
+                    new CreateMonitorRequestDto("Fourth", "/fourth", "GET", 60, 5000, 200, null, 3, 2, null, true)))
+                    .isInstanceOf(RequestLimitExceededException.class)
+                    .hasMessageContaining("maximum of 3");
 
             when(monitorRequestRepository.countByMonitorId(monitorId)).thenReturn(1L);
             assertThatThrownBy(() -> service.createRequest(
@@ -706,6 +1112,273 @@ class MonitorAndRequestTests {
             assertThat(savedEvents.get(4).getPayload().effectiveActive()).isFalse();
             verify(monitorRequestRepository).delete(req);
         }
+
+        @Test
+        void createRequestsBatchEnforcesCapDuplicatesAndInheritanceAndMergedRedactedViews() {
+            UUID userId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+            Instant sharedAnchor = Instant.parse("2026-11-28T21:00:00Z");
+            Monitor monitor = new Monitor(userId, "API", "https://api.example.com", true);
+            monitor.setId(monitorId);
+            monitor.setDefaultIntervalSeconds(120);
+            monitor.setDefaultTimeoutMs(3000);
+            monitor.setSyncScheduleAnchor(true);
+            monitor.setSharedAnchorAt(sharedAnchor);
+            monitor.setDefaultRequestConfig(encryptor.encryptForMonitorDefaults(
+                    new RequestConfigInput(
+                            1,
+                            List.of(
+                                    new RequestConfigInput.HeaderInput("X-Default", "def", false),
+                                    new RequestConfigInput.HeaderInput("Authorization", "Bearer monitor-secret", true)
+                            ),
+                            null,
+                            new RequestConfigInput.AuthInput(RequestConfig.AuthType.BEARER, "auth-secret", null, null, null, null, null),
+                            null
+                    ),
+                    null
+            ));
+
+            MonitorRequest existing = buildRequest(monitorId, "Existing", true, 1L, sharedAnchor);
+            existing.setPath("/existing");
+            existing.setRequestMethod("GET");
+
+            when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(monitor));
+            when(monitorRequestRepository.findAllByMonitorIdOrderByCreatedAtAsc(monitorId)).thenReturn(List.of(existing));
+            when(monitorRequestRepository.saveAllAndFlush(anyList())).thenAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                List<MonitorRequest> list = (List<MonitorRequest>) inv.getArgument(0);
+                for (MonitorRequest req : list) {
+                    req.setId(UUID.randomUUID());
+                    req.setCreatedAt(clock.instant());
+                    req.setUpdatedAt(clock.instant());
+                }
+                return list;
+            });
+
+            // Reject duplicate against existing child (422)
+            assertThatThrownBy(() -> service.createRequestsBatch(
+                    userId,
+                    monitorId,
+                    new BatchCreateMonitorRequestsDto(List.of(
+                            new CreateMonitorRequestDto("Dup", "existing", "get", null, null, null, null, null, null, null, true)))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Duplicate endpoint");
+
+            // Reject cap overflow (409)
+            MonitorProperties customProps = new MonitorProperties();
+            customProps.setMaxRequestsPerMonitor(2);
+            MonitorRequestService smallCapService = new MonitorRequestService(
+                    monitorRepository, monitorRequestRepository, outboxEventRepository, encryptor, customProps, clock);
+            assertThatThrownBy(() -> smallCapService.createRequestsBatch(
+                    userId,
+                    monitorId,
+                    new BatchCreateMonitorRequestsDto(List.of(
+                            new CreateMonitorRequestDto("A", "/a", "GET", null, null, null, null, null, null, null, true),
+                            new CreateMonitorRequestDto("B", "/b", "GET", null, null, null, null, null, null, null, true)))))
+                    .isInstanceOf(RequestLimitExceededException.class);
+
+            // Successful batch creation with merged redacted view + syncScheduleAnchor
+            List<MonitorRequestResponse> created = service.createRequestsBatch(
+                    userId,
+                    monitorId,
+                    new BatchCreateMonitorRequestsDto(List.of(
+                            new CreateMonitorRequestDto("Orders", "/orders", "POST", null, null, 201, null, 3, 2, null, true, null),
+                            new CreateMonitorRequestDto("Health", "/health", "GET", 90, 4000, 200, null, 3, 2, null, true, false)
+                    )));
+
+            assertThat(created).hasSize(2);
+            MonitorRequestResponse orders = created.get(0);
+            assertThat(orders.intervalSeconds()).isEqualTo(120);
+            assertThat(orders.timeoutMs()).isEqualTo(3000);
+            assertThat(orders.scheduleAnchorAt()).isEqualTo(sharedAnchor);
+            assertThat(orders.inheritsMonitorDefaults()).isTrue();
+            assertThat(orders.inheritsDefaultInterval()).isTrue();
+            assertThat(orders.inheritsDefaultTimeout()).isTrue();
+            assertThat(orders.requestConfig().headers()).hasSize(2);
+            assertThat(orders.requestConfig().headers().get(1).value()).isEqualTo(RequestConfigView.REDACTED_VALUE);
+            assertThat(orders.requestConfig().auth().maskedCredential()).isEqualTo(RequestConfigView.REDACTED_VALUE);
+
+            MonitorRequestResponse health = created.get(1);
+            assertThat(health.intervalSeconds()).isEqualTo(90);
+            assertThat(health.timeoutMs()).isEqualTo(4000);
+            assertThat(health.inheritsMonitorDefaults()).isFalse();
+            assertThat(health.requestConfig()).isNull();
+
+            verify(outboxEventRepository).saveAll(anyList());
+        }
+
+        @Test
+        void createRequestsBatchRejectsNullItemsAndTreatsLegacyNoLeadingSlashAsDuplicate() {
+            UUID userId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+            Monitor monitor = new Monitor(userId, "API", "https://api.example.com", true);
+            monitor.setId(monitorId);
+
+            MonitorRequest legacyExisting = buildRequest(monitorId, "Legacy Health", true, 1L, clock.instant());
+            legacyExisting.setPath("health");
+            legacyExisting.setRequestMethod("get");
+
+            when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(monitor));
+            when(monitorRequestRepository.findAllByMonitorIdOrderByCreatedAtAsc(monitorId))
+                    .thenReturn(List.of(legacyExisting));
+
+            assertThatThrownBy(() -> service.createRequestsBatch(
+                    userId,
+                    monitorId,
+                    new BatchCreateMonitorRequestsDto(Arrays.asList((CreateMonitorRequestDto) null))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessage("Endpoint item must not be null");
+
+            assertThatThrownBy(() -> service.createRequestsBatch(
+                    userId,
+                    monitorId,
+                    new BatchCreateMonitorRequestsDto(List.of(
+                            new CreateMonitorRequestDto(
+                                    "Normalized Dup", "/health", "GET",
+                                    null, null, null, null, null, null, null, true)))))
+                    .isInstanceOf(MonitorValidationException.class)
+                    .hasMessageContaining("Duplicate endpoint");
+        }
+
+        @Test
+        void updateRequestSupportsInheritanceOptOutSnapBackAndRedactedSecretPreservation() {
+            UUID userId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+            UUID requestId = UUID.randomUUID();
+            Instant sharedAnchor = Instant.parse("2026-11-28T20:00:00Z");
+
+            Monitor monitor = new Monitor(userId, "API", "https://api.example.com", true);
+            monitor.setId(monitorId);
+            monitor.setDefaultIntervalSeconds(180);
+            monitor.setDefaultTimeoutMs(2500);
+            monitor.setSyncScheduleAnchor(true);
+            monitor.setSharedAnchorAt(sharedAnchor);
+            monitor.setDefaultRequestConfig(encryptor.encryptForMonitorDefaults(
+                    new RequestConfigInput(
+                            1,
+                            List.of(new RequestConfigInput.HeaderInput("X-Default", "from-monitor", false)),
+                            null,
+                            new RequestConfigInput.AuthInput(RequestConfig.AuthType.BEARER, "monitor-token", null, null, null, null, null),
+                            null
+                    ),
+                    null
+            ));
+
+            MonitorRequest req = buildRequest(monitorId, "Orders", true, 1L, sharedAnchor);
+            req.setId(requestId);
+            req.setIntervalSeconds(180);
+            req.setTimeoutMs(2500);
+            req.setInheritsMonitorDefaults(true);
+            req.setInheritsDefaultInterval(true);
+            req.setInheritsDefaultTimeout(true);
+            req.setRequestConfig(encryptor.encryptForStorage(new RequestConfigInput(
+                    1,
+                    List.of(new RequestConfigInput.HeaderInput("X-Api-Key", "child-secret-key", true)),
+                    null,
+                    null,
+                    null
+            )));
+
+            when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(monitor));
+            when(monitorRequestRepository.findByIdAndMonitorId(requestId, monitorId)).thenReturn(Optional.of(req));
+            when(monitorRequestRepository.save(any(MonitorRequest.class))).thenAnswer(inv -> inv.getArgument(0));
+
+            // 1. While inheriting monitor defaults, updating with "********" preserves child secret header
+            //    and keeps child.auth == null (preserving monitor inherited BEARER auth)
+            clock.advanceSeconds(30);
+            MonitorRequestResponse preservedInherited = service.updateRequest(
+                    userId,
+                    monitorId,
+                    requestId,
+                    new UpdateMonitorRequestDto(
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            new RequestConfigInput(
+                                    1,
+                                    List.of(new RequestConfigInput.HeaderInput("X-Api-Key", RequestConfigView.REDACTED_VALUE, true)),
+                                    null,
+                                    new RequestConfigInput.AuthInput(RequestConfig.AuthType.BEARER, RequestConfigView.REDACTED_VALUE, null, null, null, null, null),
+                                    null
+                            ),
+                            null,
+                            null
+                    ));
+            assertThat(preservedInherited.inheritsMonitorDefaults()).isTrue();
+            assertThat(req.getRequestConfig().auth()).isNull();
+            assertThat(preservedInherited.requestConfig().headers()).extracting(RequestConfigView.HeaderView::name)
+                    .containsExactly("X-Default", "X-Api-Key");
+            assertThat(preservedInherited.requestConfig().auth().type()).isEqualTo(RequestConfig.AuthType.BEARER);
+            assertThat(encryptor.decryptForExecution(req.getRequestConfig()).headers().getFirst().value())
+                    .isEqualTo("child-secret-key");
+
+            // 2. Opting out (Boolean.FALSE) clears all 3 inherits_* flags keeping materialized 180 / 2500,
+            //    preserving child's own "********" header and gating off merged monitor defaults
+            clock.advanceSeconds(30);
+            MonitorRequestResponse optedOut = service.updateRequest(
+                    userId,
+                    monitorId,
+                    requestId,
+                    new UpdateMonitorRequestDto(
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            new RequestConfigInput(
+                                    1,
+                                    List.of(new RequestConfigInput.HeaderInput("X-Api-Key", RequestConfigView.REDACTED_VALUE, true)),
+                                    null,
+                                    null,
+                                    null
+                            ),
+                            null,
+                            false
+                    ));
+
+            assertThat(optedOut.inheritsMonitorDefaults()).isFalse();
+            assertThat(optedOut.inheritsDefaultInterval()).isFalse();
+            assertThat(optedOut.inheritsDefaultTimeout()).isFalse();
+            assertThat(optedOut.intervalSeconds()).isEqualTo(180);
+            assertThat(optedOut.timeoutMs()).isEqualTo(2500);
+            assertThat(optedOut.requestConfig().headers()).extracting(RequestConfigView.HeaderView::name)
+                    .containsExactly("X-Api-Key");
+            assertThat(optedOut.requestConfig().auth()).isNull();
+            assertThat(encryptor.decryptForExecution(req.getRequestConfig()).headers().getFirst().value())
+                    .isEqualTo("child-secret-key");
+
+            // 3. Explicit intervalSeconds=90 while monitor default=180; then Boolean.TRUE snaps omitted timeoutMs and intervalSeconds back to defaults
+            req.setIntervalSeconds(90);
+            req.setTimeoutMs(7000);
+            clock.advanceSeconds(30);
+            MonitorRequestResponse snappedBack = service.updateRequest(
+                    userId,
+                    monitorId,
+                    requestId,
+                    new UpdateMonitorRequestDto(
+                            null, null, null, null, null, null, null, null, null, null, null, true));
+
+            assertThat(snappedBack.inheritsMonitorDefaults()).isTrue();
+            assertThat(snappedBack.inheritsDefaultInterval()).isTrue();
+            assertThat(snappedBack.inheritsDefaultTimeout()).isTrue();
+            assertThat(snappedBack.intervalSeconds()).isEqualTo(180);
+            assertThat(snappedBack.timeoutMs()).isEqualTo(2500);
+            // Interval changed 90 -> 180 while syncScheduleAnchor=true, so anchor pins to sharedAnchor
+            assertThat(snappedBack.scheduleAnchorAt()).isEqualTo(sharedAnchor);
+            assertThat(snappedBack.requestConfig().headers()).extracting(RequestConfigView.HeaderView::name)
+                    .containsExactly("X-Default", "X-Api-Key");
+            assertThat(snappedBack.requestConfig().auth().type()).isEqualTo(RequestConfig.AuthType.BEARER);
+        }
     }
 
     @Nested
@@ -740,6 +1413,9 @@ class MonitorAndRequestTests {
 
         @MockitoBean
         private MonitorRequestService monitorRequestService;
+
+        @MockitoBean
+        private MonitorTestAllService monitorTestAllService;
 
         @Test
         void endpointsRequireAuthenticationAndEnforceCrudAndErrorMappings() throws Exception {
@@ -835,12 +1511,12 @@ class MonitorAndRequestTests {
                     .andExpect(jsonPath("$.requestConfig.headers[0].isSecret").value(true))
                     .andExpect(jsonPath("$.requestConfig.headers[0].value").value("********"));
 
-            doThrow(new RequestLimitExceededException("Max 5 requests"))
+            doThrow(new RequestLimitExceededException("Max 20 requests"))
                     .when(monitorRequestService).createRequest(any(), any(), any());
             mockMvc.perform(post("/api/v1/monitors/{id}/requests", monitorId)
                             .with(user(userId.toString()))
                             .contentType(MediaType.APPLICATION_JSON)
-                            .content("{\"name\":\"Sixth\"}"))
+                            .content("{\"name\":\"TwentyFirst\"}"))
                     .andExpect(status().isConflict())
                     .andExpect(jsonPath("$.status").value(409));
 
@@ -872,6 +1548,156 @@ class MonitorAndRequestTests {
 
             mockMvc.perform(delete("/api/v1/monitors/{id}/requests/{reqId}", monitorId, requestId).with(user(userId.toString())))
                     .andExpect(status().isNoContent());
+
+            // POST /api/v1/monitors/{id}/requests/batch -> 201, 400 (empty), 409 (cap overflow)
+            when(monitorRequestService.createRequestsBatch(any(), any(), any())).thenReturn(List.of(reqResp));
+            mockMvc.perform(post("/api/v1/monitors/{id}/requests/batch", monitorId)
+                            .with(user(userId.toString()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"endpoints\":[{\"name\":\"Login\",\"path\":\"/login\",\"requestMethod\":\"POST\"}]}"))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$[0].id").value(requestId.toString()));
+
+            mockMvc.perform(post("/api/v1/monitors/{id}/requests/batch", monitorId)
+                            .with(user(userId.toString()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"endpoints\":[]}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value(400));
+
+            doThrow(new RequestLimitExceededException("Max 20 requests"))
+                    .when(monitorRequestService).createRequestsBatch(any(), any(), any());
+            mockMvc.perform(post("/api/v1/monitors/{id}/requests/batch", monitorId)
+                            .with(user(userId.toString()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"endpoints\":[{\"name\":\"Overflow\",\"path\":\"/overflow\"}]}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.status").value(409));
+
+            // Null element inside endpoints[] -> 400 Bad Request across POST/PUT monitor and POST batch (WR-01)
+            org.mockito.Mockito.reset(monitorService, monitorRequestService);
+            mockMvc.perform(post("/api/v1/monitors")
+                            .with(user(userId.toString()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"name\":\"Core API\",\"url\":\"https://api.example.com\",\"endpoints\":[null]}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value(400))
+                    .andExpect(jsonPath("$.fieldErrors").isArray());
+
+            mockMvc.perform(put("/api/v1/monitors/{id}", monitorId)
+                            .with(user(userId.toString()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"endpoints\":[null]}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value(400))
+                    .andExpect(jsonPath("$.fieldErrors").isArray());
+
+            mockMvc.perform(post("/api/v1/monitors/{id}/requests/batch", monitorId)
+                            .with(user(userId.toString()))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"endpoints\":[null]}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.status").value(400))
+                    .andExpect(jsonPath("$.fieldErrors").isArray());
+
+            verify(monitorService, never()).createMonitor(any(), any());
+            verify(monitorService, never()).updateMonitor(any(), any(), any());
+            verify(monitorRequestService, never()).createRequestsBatch(any(), any(), any());
+        }
+
+        @Test
+        void testAllEndpointsEnforcesAuthOwnershipDefaultsAndIncludeInactiveParam() throws Exception {
+            UUID userId = UUID.randomUUID();
+            UUID monitorId = UUID.randomUUID();
+            UUID requestId = UUID.randomUUID();
+            Instant now = Instant.parse("2026-11-28T22:00:00Z");
+
+            // Unauthenticated & invalid principal -> 401
+            mockMvc.perform(post("/api/v1/monitors/{id}/test-all", monitorId))
+                    .andExpect(status().isUnauthorized());
+            mockMvc.perform(post("/api/v1/monitors/{id}/test-all", monitorId).with(user("not-a-uuid")))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.status").value(401));
+
+            // Ownership denial -> 403
+            doThrow(new MonitorAccessDeniedException("Forbidden"))
+                    .when(monitorTestAllService).testAll(userId, monitorId, false);
+            mockMvc.perform(post("/api/v1/monitors/{id}/test-all", monitorId).with(user(userId.toString())))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.status").value(403));
+
+            // Missing monitor -> 404
+            doThrow(new MonitorNotFoundException("Missing"))
+                    .when(monitorTestAllService).testAll(userId, monitorId, false);
+            mockMvc.perform(post("/api/v1/monitors/{id}/test-all", monitorId).with(user(userId.toString())))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.status").value(404));
+
+            // Default includeInactive=false -> 200 OK JSON
+            MonitorTestAllResponse defaultResp = new MonitorTestAllResponse(
+                    monitorId,
+                    now,
+                    1,
+                    1,
+                    0,
+                    List.of(new MonitorTestAllResponse.EndpointTestResult(
+                            requestId,
+                            "Health",
+                            "/health",
+                            "GET",
+                            true,
+                            200,
+                            37L,
+                            null,
+                            null,
+                            List.of()
+                    ))
+            );
+            org.mockito.Mockito.reset(monitorTestAllService);
+            when(monitorTestAllService.testAll(userId, monitorId, false)).thenReturn(defaultResp);
+
+            mockMvc.perform(post("/api/v1/monitors/{id}/test-all", monitorId).with(user(userId.toString())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.monitorId").value(monitorId.toString()))
+                    .andExpect(jsonPath("$.totalEndpoints").value(1))
+                    .andExpect(jsonPath("$.passedCount").value(1))
+                    .andExpect(jsonPath("$.failedCount").value(0))
+                    .andExpect(jsonPath("$.results[0].monitorRequestId").value(requestId.toString()))
+                    .andExpect(jsonPath("$.results[0].isSuccess").value(true))
+                    .andExpect(jsonPath("$.results[0].httpStatusCode").value(200));
+
+            verify(monitorTestAllService).testAll(userId, monitorId, false);
+
+            // Explicit ?includeInactive=true -> 200 OK JSON
+            UUID inactiveId = UUID.randomUUID();
+            MonitorTestAllResponse includeInactiveResp = new MonitorTestAllResponse(
+                    monitorId,
+                    now,
+                    2,
+                    1,
+                    1,
+                    List.of(
+                            new MonitorTestAllResponse.EndpointTestResult(
+                                    requestId, "Health", "/health", "GET", true, 200, 37L, null, null, List.of()),
+                            new MonitorTestAllResponse.EndpointTestResult(
+                                    inactiveId, "Create Order", "/orders", "POST", false, 500, 82L,
+                                    "HTTP_5XX", "Server error", List.of("Non-idempotent method warning"))
+                    )
+            );
+            when(monitorTestAllService.testAll(userId, monitorId, true)).thenReturn(includeInactiveResp);
+
+            mockMvc.perform(post("/api/v1/monitors/{id}/test-all", monitorId)
+                            .param("includeInactive", "true")
+                            .with(user(userId.toString())))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalEndpoints").value(2))
+                    .andExpect(jsonPath("$.passedCount").value(1))
+                    .andExpect(jsonPath("$.failedCount").value(1))
+                    .andExpect(jsonPath("$.results[1].monitorRequestId").value(inactiveId.toString()))
+                    .andExpect(jsonPath("$.results[1].isSuccess").value(false))
+                    .andExpect(jsonPath("$.results[1].warnings[0]").value("Non-idempotent method warning"));
+
+            verify(monitorTestAllService).testAll(userId, monitorId, true);
         }
     }
 

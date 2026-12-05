@@ -29,6 +29,35 @@ public record UpdateMonitorRequestDto(
 
         @JsonProperty("isActive")
         @JsonAlias("active")
-        Boolean isActive
+        Boolean isActive,
+
+        Boolean inheritsMonitorDefaults
 ) {
+    public UpdateMonitorRequestDto(
+            String name,
+            String path,
+            String requestMethod,
+            Integer intervalSeconds,
+            Integer timeoutMs,
+            Integer expectedStatusCode,
+            Integer expectedResponseTimeMs,
+            Integer failureThreshold,
+            Integer recoveryThreshold,
+            RequestConfigInput requestConfig,
+            Boolean isActive) {
+        this(
+                name,
+                path,
+                requestMethod,
+                intervalSeconds,
+                timeoutMs,
+                expectedStatusCode,
+                expectedResponseTimeMs,
+                failureThreshold,
+                recoveryThreshold,
+                requestConfig,
+                isActive,
+                null
+        );
+    }
 }

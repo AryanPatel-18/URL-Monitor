@@ -1,17 +1,20 @@
 package com.example.UrlMonitor.worker;
 
+import com.example.UrlMonitor.common.ErrorMessageSanitizer;
 import com.example.UrlMonitor.messaging.CheckDueEvent;
 import com.example.UrlMonitor.messaging.CheckResultEvent;
 import com.example.UrlMonitor.monitor.DecryptedRequestConfig;
 import com.example.UrlMonitor.monitor.MonitorExecutionTarget;
 import com.example.UrlMonitor.monitor.RequestConfig;
 import com.example.UrlMonitor.monitor.RequestConfigEncryptor;
+import com.example.UrlMonitor.monitor.RequestConfigMerger;
 import com.example.UrlMonitor.observability.WorkerMetrics;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
@@ -31,7 +34,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -47,7 +49,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 
 /**
  * Outbound HTTP check executor backed by JDK {@link HttpClient} with {@link HttpClient.Redirect#NEVER},
@@ -55,23 +56,16 @@ import java.util.regex.Pattern;
  * and strict secret redaction (W-1, W-2, W-3, W-7, W-8, W-9).
  */
 @Component
+@Primary
 @Profile("!test")
 public class JavaHttpCheckExecutor implements HttpCheckExecutor {
 
     private static final Logger log = LoggerFactory.getLogger(JavaHttpCheckExecutor.class);
 
     public static final int MAX_ERROR_TYPE_LENGTH = 50;
-    public static final int MAX_ERROR_MESSAGE_LENGTH = 1000;
+    public static final int MAX_ERROR_MESSAGE_LENGTH = ErrorMessageSanitizer.MAX_ERROR_MESSAGE_LENGTH;
 
-    private static final int MIN_LITERAL_SECRET_LENGTH = 4;
-    private static final Pattern URL_QUERY_PATTERN =
-            Pattern.compile("(https?://[^\\s?#]+)\\?[^\\s#]*");
-    private static final Pattern URL_USERINFO_PATTERN =
-            Pattern.compile("(https?://)[^\\s/@]+@");
-    private static final Pattern AUTH_SCHEME_TOKEN_PATTERN =
-            Pattern.compile("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+");
-    private static final Pattern AUTH_HEADER_PATTERN =
-            Pattern.compile("(?i)\\b(x-api-key|authorization)\\s*([:=])\\s*(?!Bearer\\b|Basic\\b)[^\\s,;]+");
+    private static final int MIN_LITERAL_SECRET_LENGTH = ErrorMessageSanitizer.MIN_LITERAL_SECRET_LENGTH;
 
     private static final Set<String> METHODS_WITH_BODY = Set.of("POST", "PUT", "PATCH", "DELETE");
 
@@ -160,59 +154,6 @@ public class JavaHttpCheckExecutor implements HttpCheckExecutor {
         Objects.requireNonNull(event, "event must not be null");
         Objects.requireNonNull(target, "target must not be null");
 
-        final URI baseTargetUri;
-        final SsrfValidator.ValidatedTarget initialValidation;
-        try {
-            baseTargetUri = ssrfValidator.assembleTargetUri(target.baseUrl(), target.path());
-            initialValidation = ssrfValidator.validateAndResolve(baseTargetUri);
-        } catch (SsrfBlockedException ex) {
-            if (metrics != null) {
-                metrics.incrementNetworkErrors();
-            }
-            return CompletableFuture.completedFuture(failureResult(
-                    event, 0L, "SSRF_BLOCKED", ex.getMessage(), List.of()));
-        } catch (DnsResolutionException ex) {
-            if (metrics != null) {
-                metrics.incrementNetworkErrors();
-            }
-            return CompletableFuture.completedFuture(failureResult(
-                    event, 0L, "DNS_ERROR", ex.getMessage(), List.of()));
-        }
-
-        final DecryptedRequestConfig decryptedConfig;
-        try {
-            decryptedConfig = target.requestConfig() != null
-                    ? requestConfigEncryptor.decryptForExecution(target.requestConfig())
-                    : null;
-        } catch (Exception ex) {
-            log.warn("Failed to decrypt request_config for monitorRequestId={}", target.id());
-            return CompletableFuture.failedFuture(
-                    new ConfigDecryptionException("Failed to decrypt request_config", ex));
-        }
-
-        List<String> secretsToRedact = collectSecrets(decryptedConfig, baseTargetUri);
-
-        final URI finalUri;
-        final HttpRequest httpRequest;
-        final int rawTimeoutMs = event.timeoutMs() != null ? event.timeoutMs() : target.timeoutMs();
-        final long clampedTimeoutMs = Math.min(properties.getMaxRequestTimeoutMs(), Math.max(1L, rawTimeoutMs));
-        final int effectiveTimeoutMs = (int) Math.min(Integer.MAX_VALUE, clampedTimeoutMs);
-        try {
-            finalUri = appendQueryApiKeyIfConfigured(baseTargetUri, decryptedConfig);
-            httpRequest = buildHttpRequest(finalUri, target.requestMethod(), effectiveTimeoutMs, decryptedConfig);
-        } catch (Exception ex) {
-            if (metrics != null) {
-                metrics.incrementNetworkErrors();
-            }
-            return CompletableFuture.completedFuture(failureResult(
-                    event, 0L, "HTTP_ERROR", ex.getMessage(), secretsToRedact));
-        }
-
-        boolean needsBody = assertionEvaluator.needsResponseBody(target);
-        RequestConfig.AssertionsConfig assertions = target.requestConfig() != null
-                ? target.requestConfig().assertions()
-                : null;
-
         CompletableFuture<CheckResultEvent> resultFuture = new CompletableFuture<>();
         AtomicReference<CompletableFuture<?>> inFlightSendFuture = new AtomicReference<>();
         AtomicReference<Thread> waiterThread = new AtomicReference<>();
@@ -222,6 +163,95 @@ public class JavaHttpCheckExecutor implements HttpCheckExecutor {
             if (resultFuture.isDone()) {
                 return;
             }
+
+            final URI baseTargetUri;
+            final SsrfValidator.ValidatedTarget initialValidation;
+            waiterThread.set(Thread.currentThread());
+            try {
+                if (resultFuture.isDone()) {
+                    return;
+                }
+                baseTargetUri = ssrfValidator.assembleTargetUri(target.baseUrl(), target.path());
+                initialValidation = ssrfValidator.validateAndResolve(baseTargetUri);
+            } catch (SsrfBlockedException ex) {
+                if (metrics != null) {
+                    metrics.incrementNetworkErrors();
+                }
+                resultFuture.complete(failureResult(
+                        event, 0L, "SSRF_BLOCKED", ex.getMessage(), List.of()));
+                return;
+            } catch (DnsResolutionException ex) {
+                if (metrics != null) {
+                    metrics.incrementNetworkErrors();
+                }
+                resultFuture.complete(failureResult(
+                        event, 0L, "DNS_ERROR", ex.getMessage(), List.of()));
+                return;
+            } catch (Throwable ex) {
+                resultFuture.completeExceptionally(unwrapThrowable(ex));
+                return;
+            } finally {
+                waiterThread.set(null);
+                Thread.interrupted();
+            }
+
+            if (resultFuture.isDone()) {
+                return;
+            }
+
+            final RequestConfig effectiveConfig;
+            try {
+                effectiveConfig = RequestConfigMerger.merge(
+                        target.defaultRequestConfig(),
+                        target.requestConfig(),
+                        target.inheritsMonitorDefaults()
+                );
+            } catch (RuntimeException ex) {
+                if (metrics != null) {
+                    metrics.incrementNetworkErrors();
+                }
+                resultFuture.complete(failureResult(
+                        event, 0L, "HTTP_ERROR", ex.getMessage(), List.of()));
+                return;
+            }
+
+            final DecryptedRequestConfig decryptedConfig;
+            try {
+                decryptedConfig = effectiveConfig != null
+                        ? requestConfigEncryptor.decryptForExecution(effectiveConfig)
+                        : null;
+            } catch (Exception ex) {
+                log.warn("Failed to decrypt request_config for monitorRequestId={}", target.id());
+                resultFuture.completeExceptionally(
+                        new ConfigDecryptionException("Failed to decrypt request_config", ex));
+                return;
+            }
+
+            List<String> secretsToRedact = collectSecrets(decryptedConfig, baseTargetUri);
+
+            final URI finalUri;
+            final HttpRequest httpRequest;
+            final int rawTimeoutMs = event.timeoutMs() != null ? event.timeoutMs() : target.timeoutMs();
+            final long clampedTimeoutMs = Math.min(properties.getMaxRequestTimeoutMs(), Math.max(1L, rawTimeoutMs));
+            final int effectiveTimeoutMs = (int) Math.min(Integer.MAX_VALUE, clampedTimeoutMs);
+            try {
+                finalUri = appendQueryApiKeyIfConfigured(baseTargetUri, decryptedConfig);
+                httpRequest = buildHttpRequest(finalUri, target.requestMethod(), effectiveTimeoutMs, decryptedConfig);
+            } catch (Exception ex) {
+                if (metrics != null) {
+                    metrics.incrementNetworkErrors();
+                }
+                resultFuture.complete(failureResult(
+                        event, 0L, "HTTP_ERROR", ex.getMessage(), secretsToRedact));
+                return;
+            }
+
+            RequestConfig.AssertionsConfig assertions = effectiveConfig != null
+                    ? effectiveConfig.assertions()
+                    : null;
+            boolean needsBody = assertions != null
+                    && (!assertions.bodyContains().isEmpty() || !assertions.jsonPath().isEmpty());
+
             final PermitLease permits;
             waiterThread.set(Thread.currentThread());
             try {
@@ -263,6 +293,12 @@ public class JavaHttpCheckExecutor implements HttpCheckExecutor {
                 }
             });
         }, permitExecutor);
+
+        permitTask.whenComplete((ignored, taskEx) -> {
+            if (taskEx != null) {
+                resultFuture.completeExceptionally(unwrapThrowable(taskEx));
+            }
+        });
 
         resultFuture.whenComplete((res, ex) -> {
             if (resultFuture.isCancelled()) {
@@ -657,27 +693,7 @@ public class JavaHttpCheckExecutor implements HttpCheckExecutor {
     }
 
     static String sanitizeErrorMessage(String rawMessage, List<String> secretsToRedact) {
-        if (rawMessage == null) {
-            return null;
-        }
-        String sanitized = rawMessage.replace('\r', ' ').replace('\n', ' ').trim();
-        if (secretsToRedact != null && !secretsToRedact.isEmpty()) {
-            List<String> orderedSecrets = secretsToRedact.stream()
-                    .filter(s -> s != null && s.length() >= MIN_LITERAL_SECRET_LENGTH)
-                    .sorted(Comparator.comparingInt(String::length).reversed())
-                    .toList();
-            for (String secret : orderedSecrets) {
-                sanitized = sanitized.replace(secret, "[REDACTED]");
-            }
-        }
-        sanitized = URL_QUERY_PATTERN.matcher(sanitized).replaceAll("$1?[REDACTED]");
-        sanitized = URL_USERINFO_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]@");
-        sanitized = AUTH_SCHEME_TOKEN_PATTERN.matcher(sanitized).replaceAll("$1 [REDACTED]");
-        sanitized = AUTH_HEADER_PATTERN.matcher(sanitized).replaceAll("$1$2 [REDACTED]");
-        if (sanitized.length() > MAX_ERROR_MESSAGE_LENGTH) {
-            sanitized = sanitized.substring(0, MAX_ERROR_MESSAGE_LENGTH);
-        }
-        return sanitized;
+        return ErrorMessageSanitizer.sanitize(rawMessage, secretsToRedact);
     }
 
     static String truncateErrorType(String errorType) {

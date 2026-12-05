@@ -1156,6 +1156,192 @@ class MonitoringWorkerTests {
             assertThat(followUpRes.isSuccess()).isTrue();
             assertThat(leakRegistry.get("monitor.urls.worker.active.concurrency").gauge().value()).isZero();
         }
+
+        @Test
+        void mergesDefaultRequestConfigOnlyWhenInheritsMonitorDefaultsIsTrueHonorsOverridesAndOptOutAndScrubsSecrets()
+                throws Exception {
+            AtomicReference<String> receivedAuth = new AtomicReference<>();
+            AtomicReference<String> receivedEnv = new AtomicReference<>();
+            AtomicReference<String> receivedDefaultHeader = new AtomicReference<>();
+            AtomicReference<String> receivedChildHeader = new AtomicReference<>();
+
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/merged", exchange -> {
+                receivedAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+                receivedEnv.set(exchange.getRequestHeaders().getFirst("X-Env"));
+                receivedDefaultHeader.set(exchange.getRequestHeaders().getFirst("X-Default-Secret"));
+                receivedChildHeader.set(exchange.getRequestHeaders().getFirst("X-Child-Secret"));
+                byte[] resp = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(resp);
+                }
+            });
+            server.start();
+
+            int port = server.getAddress().getPort();
+            String baseUrl = "http://127.0.0.1:" + port;
+            WorkerProperties props = new WorkerProperties();
+            props.setAllowedPorts(Set.of(port));
+
+            RequestConfigEncryptor encryptor = new AesGcmRequestConfigEncryptor(1, "1:" + TEST_KEY_BASE64);
+            SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+            WorkerMetrics metrics = new WorkerMetrics(meterRegistry);
+            executor = new JavaHttpCheckExecutor(
+                    props,
+                    encryptor,
+                    localLoopbackValidator(port),
+                    new ResponseAssertionEvaluator(OBJECT_MAPPER),
+                    metrics,
+                    Clock.systemUTC()
+            );
+
+            RequestConfig defaultConfig = new RequestConfig(
+                    1,
+                    List.of(
+                            new RequestConfig.HeaderEntry("X-Env", "staging", false, null),
+                            new RequestConfig.HeaderEntry("X-Default-Secret", null, true,
+                                    encryptor.encrypt("default-header-secret"))
+                    ),
+                    null,
+                    new RequestConfig.AuthConfig(
+                            RequestConfig.AuthType.BEARER,
+                            encryptor.encrypt("default-bearer-secret"),
+                            null, null, null, null, null
+                    ),
+                    null
+            );
+
+            // 1. inheritsMonitorDefaults = true: inherits default BEARER auth & X-Default-Secret, child overrides X-Env
+            RequestConfig childInheriting = new RequestConfig(
+                    1,
+                    List.of(
+                            new RequestConfig.HeaderEntry("x-env", "prod", false, null),
+                            new RequestConfig.HeaderEntry("X-Child-Secret", null, true,
+                                    encryptor.encrypt("child-header-secret"))
+                    ),
+                    null,
+                    null,
+                    new RequestConfig.AssertionsConfig(
+                            null, null, null,
+                            List.of(new RequestConfig.JsonPathAssertion(
+                                    "$.status", RequestConfig.JsonPathOperator.EQUALS, "UP"))
+                    )
+            );
+            UUID req1 = UUID.randomUUID();
+            CheckDueEvent ev1 = new CheckDueEvent(UUID.randomUUID(), req1, Instant.now(), 3000, 1L);
+            MonitorExecutionTarget inheritingTarget = new MonitorExecutionTarget(
+                    req1, UUID.randomUUID(), baseUrl, "/merged", "GET",
+                    60, 3000, 200, null, childInheriting,
+                    1L, true, true, Instant.now(), defaultConfig, true
+            );
+            CheckResultEvent res1 = executor.execute(ev1, inheritingTarget).get(5, TimeUnit.SECONDS);
+
+            assertThat(res1.isSuccess()).isTrue();
+            assertThat(receivedAuth.get()).isEqualTo("Bearer default-bearer-secret");
+            assertThat(receivedEnv.get()).isEqualTo("prod");
+            assertThat(receivedDefaultHeader.get()).isEqualTo("default-header-secret");
+            assertThat(receivedChildHeader.get()).isEqualTo("child-header-secret");
+
+            // 2. inheritsMonitorDefaults = true with explicit AuthConfig.none() opts out of default auth
+            receivedAuth.set(null);
+            receivedEnv.set(null);
+            receivedDefaultHeader.set(null);
+            receivedChildHeader.set(null);
+
+            RequestConfig childOptOutAuth = new RequestConfig(
+                    1,
+                    List.of(new RequestConfig.HeaderEntry("X-Child-Only", "yes", false, null)),
+                    null,
+                    RequestConfig.AuthConfig.none(),
+                    null
+            );
+            UUID req2 = UUID.randomUUID();
+            CheckDueEvent ev2 = new CheckDueEvent(UUID.randomUUID(), req2, Instant.now(), 3000, 1L);
+            MonitorExecutionTarget optOutAuthTarget = new MonitorExecutionTarget(
+                    req2, UUID.randomUUID(), baseUrl, "/merged", "GET",
+                    60, 3000, 200, null, childOptOutAuth,
+                    1L, true, true, Instant.now(), defaultConfig, true
+            );
+            CheckResultEvent res2 = executor.execute(ev2, optOutAuthTarget).get(5, TimeUnit.SECONDS);
+
+            assertThat(res2.isSuccess()).isTrue();
+            assertThat(receivedAuth.get()).isNull();
+            assertThat(receivedEnv.get()).isEqualTo("staging");
+            assertThat(receivedDefaultHeader.get()).isEqualTo("default-header-secret");
+
+            // 3. inheritsMonitorDefaults = false blocks defaultRequestConfig inheritance even when non-null
+            receivedAuth.set(null);
+            receivedEnv.set(null);
+            receivedDefaultHeader.set(null);
+
+            RequestConfig childNonInheriting = new RequestConfig(
+                    1,
+                    List.of(new RequestConfig.HeaderEntry("X-Child-Secret", null, true,
+                            encryptor.encrypt("child-only-secret"))),
+                    null,
+                    null,
+                    null
+            );
+            UUID req3 = UUID.randomUUID();
+            CheckDueEvent ev3 = new CheckDueEvent(UUID.randomUUID(), req3, Instant.now(), 3000, 1L);
+            MonitorExecutionTarget nonInheritingTarget = new MonitorExecutionTarget(
+                    req3, UUID.randomUUID(), baseUrl, "/merged", "GET",
+                    60, 3000, 200, null, childNonInheriting,
+                    1L, true, true, Instant.now(), defaultConfig, false
+            );
+            CheckResultEvent res3 = executor.execute(ev3, nonInheritingTarget).get(5, TimeUnit.SECONDS);
+
+            assertThat(res3.isSuccess()).isTrue();
+            assertThat(receivedAuth.get()).isNull();
+            assertThat(receivedEnv.get()).isNull();
+            assertThat(receivedDefaultHeader.get()).isNull();
+            assertThat(receivedChildHeader.get()).isEqualTo("child-only-secret");
+
+            // 4. Legacy 14-arg sampleTarget defaults inheritsMonitorDefaults = false and passes untouched
+            MonitorExecutionTarget legacyTarget = sampleTarget(
+                    UUID.randomUUID(), baseUrl, "/merged", "GET",
+                    60, 200, null, null, 1L, true, true
+            );
+            assertThat(legacyTarget.inheritsMonitorDefaults()).isFalse();
+            assertThat(legacyTarget.defaultRequestConfig()).isNull();
+            CheckDueEvent ev4 = new CheckDueEvent(UUID.randomUUID(), legacyTarget.id(), Instant.now(), 3000, 1L);
+            assertThat(executor.execute(ev4, legacyTarget).get(5, TimeUnit.SECONDS).isSuccess()).isTrue();
+
+            // 5. Error message scrubbing covers both default and child decrypted secrets
+            AtomicInteger lookups = new AtomicInteger(0);
+            SsrfValidator secretLeakingValidator = new SsrfValidator(Set.of(port), InetAddress::getAllByName) {
+                @Override
+                public ValidatedTarget validateAndResolve(URI uri) {
+                    if (lookups.incrementAndGet() == 2) {
+                        throw new SsrfBlockedException(
+                                "Blocked connection with default-bearer-secret default-header-secret child-header-secret");
+                    }
+                    return new ValidatedTarget(
+                            uri, uri.getHost(), uri.getPort(), List.of(InetAddress.getLoopbackAddress()));
+                }
+            };
+            JavaHttpCheckExecutor scrubExecutor = new JavaHttpCheckExecutor(
+                    props,
+                    encryptor,
+                    secretLeakingValidator,
+                    new ResponseAssertionEvaluator(OBJECT_MAPPER),
+                    metrics,
+                    Clock.systemUTC()
+            );
+            try {
+                CheckResultEvent scrubRes = scrubExecutor.execute(ev1, inheritingTarget).get(5, TimeUnit.SECONDS);
+                assertThat(scrubRes.isSuccess()).isFalse();
+                assertThat(scrubRes.errorType()).isEqualTo("SSRF_BLOCKED");
+                assertThat(scrubRes.errorMessage())
+                        .contains("[REDACTED]")
+                        .doesNotContain("default-bearer-secret")
+                        .doesNotContain("default-header-secret")
+                        .doesNotContain("child-header-secret");
+            } finally {
+                scrubExecutor.shutdown();
+            }
+        }
     }
 
     @Nested

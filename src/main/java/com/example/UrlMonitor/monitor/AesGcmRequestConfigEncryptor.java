@@ -123,15 +123,10 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
         if (input == null) {
             return null;
         }
-        int schemaVersion = input.schemaVersion() == null
-                ? RequestConfig.CURRENT_SCHEMA_VERSION
-                : input.schemaVersion();
-        if (schemaVersion != RequestConfig.CURRENT_SCHEMA_VERSION) {
-            throw new MonitorValidationException("Unsupported requestConfig schemaVersion: " + schemaVersion);
-        }
+        int schemaVersion = resolveSchemaVersion(input);
 
-        List<RequestConfig.HeaderEntry> storedHeaders = encryptHeaders(input.headers());
-        RequestConfig.BodyConfig storedBody = encryptBody(input.body());
+        List<RequestConfig.HeaderEntry> storedHeaders = encryptHeaders(input.headers(), null, null, false);
+        RequestConfig.BodyConfig storedBody = encryptBody(input.body(), null, false);
         RequestConfig.AuthConfig storedAuth = encryptAuth(input.auth());
         RequestConfig.AssertionsConfig validatedAssertions = validateAssertions(input.assertions());
 
@@ -141,6 +136,62 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
                 storedBody,
                 storedAuth,
                 validatedAssertions
+        );
+    }
+
+    @Override
+    public RequestConfig encryptForUpdate(
+            RequestConfigInput input,
+            RequestConfig existingStored,
+            RequestConfig inheritedDefaults) {
+        if (input == null) {
+            return null;
+        }
+        int schemaVersion = resolveSchemaVersion(input);
+
+        List<RequestConfig.HeaderEntry> storedHeaders = encryptHeaders(
+                input.headers(), existingStored, inheritedDefaults, true);
+        RequestConfig.BodyConfig storedBody = encryptBody(input.body(), existingStored, true);
+        RequestConfig.AuthConfig storedAuth = encryptAuthForUpdate(
+                input.auth(), existingStored, inheritedDefaults);
+        RequestConfig.AssertionsConfig validatedAssertions = validateAssertions(input.assertions());
+
+        return new RequestConfig(
+                schemaVersion,
+                storedHeaders,
+                storedBody,
+                storedAuth,
+                validatedAssertions
+        );
+    }
+
+    @Override
+    public RequestConfig encryptForMonitorDefaults(
+            RequestConfigInput input,
+            RequestConfig existingDefaults) {
+        if (input == null) {
+            return null;
+        }
+        if (input.body() != null || input.assertions() != null) {
+            throw new MonitorValidationException(
+                    "Monitor defaultRequestConfig only supports headers and auth");
+        }
+        int schemaVersion = resolveSchemaVersion(input);
+
+        List<RequestConfig.HeaderEntry> storedHeaders = encryptHeaders(
+                input.headers(), existingDefaults, null, true);
+        RequestConfig.AuthConfig storedAuth = (input.auth() == null
+                || input.auth().type() == null
+                || input.auth().type() == RequestConfig.AuthType.NONE)
+                ? null
+                : encryptAuthForUpdate(input.auth(), existingDefaults, null);
+
+        return new RequestConfig(
+                schemaVersion,
+                storedHeaders,
+                null,
+                storedAuth,
+                null
         );
     }
 
@@ -245,13 +296,47 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
         return AUTO_SECRET_HEADERS.contains(name.trim().toLowerCase(Locale.ROOT));
     }
 
-    private List<RequestConfig.HeaderEntry> encryptHeaders(List<RequestConfigInput.HeaderInput> inputs) {
+    private static int resolveSchemaVersion(RequestConfigInput input) {
+        int schemaVersion = input.schemaVersion() == null
+                ? RequestConfig.CURRENT_SCHEMA_VERSION
+                : input.schemaVersion();
+        if (schemaVersion != RequestConfig.CURRENT_SCHEMA_VERSION) {
+            throw new MonitorValidationException("Unsupported requestConfig schemaVersion: " + schemaVersion);
+        }
+        return schemaVersion;
+    }
+
+    private static Map<String, RequestConfig.HeaderEntry> indexHeadersByName(RequestConfig config) {
+        if (config == null || config.headers() == null || config.headers().isEmpty()) {
+            return Map.of();
+        }
+        Map<String, RequestConfig.HeaderEntry> indexed = new HashMap<>();
+        for (RequestConfig.HeaderEntry entry : config.headers()) {
+            if (entry != null && entry.name() != null) {
+                indexed.put(entry.name().trim().toLowerCase(Locale.ROOT), entry);
+            }
+        }
+        return indexed;
+    }
+
+    private List<RequestConfig.HeaderEntry> encryptHeaders(
+            List<RequestConfigInput.HeaderInput> inputs,
+            RequestConfig existingStored,
+            RequestConfig inheritedDefaults,
+            boolean allowUpdate) {
         if (inputs == null || inputs.isEmpty()) {
             return List.of();
         }
         if (inputs.size() > MAX_HEADERS) {
             throw new MonitorValidationException("Too many headers; maximum allowed is " + MAX_HEADERS);
         }
+        Map<String, RequestConfig.HeaderEntry> existingByName = allowUpdate
+                ? indexHeadersByName(existingStored)
+                : Map.of();
+        Map<String, RequestConfig.HeaderEntry> defaultsByName = allowUpdate
+                ? indexHeadersByName(inheritedDefaults)
+                : Map.of();
+
         List<RequestConfig.HeaderEntry> entries = new ArrayList<>(inputs.size());
         for (RequestConfigInput.HeaderInput input : inputs) {
             if (input == null || input.name() == null || input.name().isBlank()) {
@@ -264,21 +349,65 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
             if (trimmedName.length() > MAX_HEADER_NAME_LENGTH) {
                 throw new MonitorValidationException("Header name exceeds " + MAX_HEADER_NAME_LENGTH + " characters");
             }
-            if (input.value() == null) {
-                throw new MonitorValidationException("Header value must not be null for header: " + trimmedName);
-            }
-            validateBoundedSingleLine(input.value(), MAX_HEADER_VALUE_LENGTH, "Header value for header: " + trimmedName);
+            String normalizedName = trimmedName.toLowerCase(Locale.ROOT);
             boolean isSecret = Boolean.TRUE.equals(input.isSecret()) || isSensitiveHeaderName(trimmedName);
-            if (isSecret) {
-                entries.add(new RequestConfig.HeaderEntry(trimmedName, null, true, encrypt(input.value())));
-            } else {
+
+            if (!isSecret) {
+                if (input.value() == null) {
+                    throw new MonitorValidationException("Header value must not be null for header: " + trimmedName);
+                }
+                validateBoundedSingleLine(input.value(), MAX_HEADER_VALUE_LENGTH, "Header value for header: " + trimmedName);
+                if (allowUpdate && RequestConfigView.REDACTED_VALUE.equals(input.value())) {
+                    RequestConfig.HeaderEntry existingEntry = existingByName.get(normalizedName);
+                    RequestConfig.HeaderEntry defaultEntry = defaultsByName.get(normalizedName);
+                    if ((existingEntry != null && existingEntry.isSecret())
+                            || (defaultEntry != null && defaultEntry.isSecret())) {
+                        throw new MonitorValidationException(
+                                "Cannot clear secret flag while submitting redacted placeholder for header: " + trimmedName);
+                    }
+                }
                 entries.add(new RequestConfig.HeaderEntry(trimmedName, input.value(), false, null));
+                continue;
+            }
+
+            if (!allowUpdate) {
+                if (input.value() == null) {
+                    throw new MonitorValidationException("Header value must not be null for header: " + trimmedName);
+                }
+                if (RequestConfigView.REDACTED_VALUE.equals(input.value())) {
+                    throw new MonitorValidationException(
+                            "Secret header value must not use redacted placeholder on creation: " + trimmedName);
+                }
+                validateBoundedSingleLine(input.value(), MAX_HEADER_VALUE_LENGTH, "Header value for header: " + trimmedName);
+                entries.add(new RequestConfig.HeaderEntry(trimmedName, null, true, encrypt(input.value())));
+            } else if (input.value() == null || RequestConfigView.REDACTED_VALUE.equals(input.value())) {
+                RequestConfig.HeaderEntry existingEntry = existingByName.get(normalizedName);
+                RequestConfig.HeaderEntry defaultEntry = defaultsByName.get(normalizedName);
+                if (existingEntry != null && existingEntry.isSecret() && existingEntry.encryptedValue() != null) {
+                    entries.add(new RequestConfig.HeaderEntry(
+                            trimmedName, null, true, existingEntry.encryptedValue()));
+                } else if (existingEntry == null
+                        && defaultEntry != null
+                        && defaultEntry.isSecret()
+                        && defaultEntry.encryptedValue() != null) {
+                    // Preserve monitor-level secret header inheritance without copying encrypted envelope into child.
+                    continue;
+                } else {
+                    throw new MonitorValidationException(
+                            "Secret header value must not be null or redacted placeholder without an existing secret: " + trimmedName);
+                }
+            } else {
+                validateBoundedSingleLine(input.value(), MAX_HEADER_VALUE_LENGTH, "Header value for header: " + trimmedName);
+                entries.add(new RequestConfig.HeaderEntry(trimmedName, null, true, encrypt(input.value())));
             }
         }
         return entries;
     }
 
-    private RequestConfig.BodyConfig encryptBody(RequestConfigInput.BodyInput input) {
+    private RequestConfig.BodyConfig encryptBody(
+            RequestConfigInput.BodyInput input,
+            RequestConfig existingStored,
+            boolean allowUpdate) {
         if (input == null) {
             return null;
         }
@@ -290,25 +419,64 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
             throw new MonitorValidationException("Body contentType exceeds 255 characters");
         }
         String content = input.content();
-        if (content != null && content.getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
-            throw new MonitorValidationException("Request body exceeds maximum allowed size of 64 KB");
-        }
         boolean isSecret = Boolean.TRUE.equals(input.isSecret());
-        if (isSecret && content != null) {
+
+        if (isSecret) {
+            if (!allowUpdate) {
+                if (RequestConfigView.REDACTED_VALUE.equals(content)) {
+                    throw new MonitorValidationException(
+                            "Secret body content must not use redacted placeholder on creation");
+                }
+                if (content != null) {
+                    validateBodyLength(content);
+                    return new RequestConfig.BodyConfig(contentType, null, true, encrypt(content));
+                }
+                return new RequestConfig.BodyConfig(contentType, null, true, null);
+            }
+            if (content == null || RequestConfigView.REDACTED_VALUE.equals(content)) {
+                if (existingStored != null
+                        && existingStored.body() != null
+                        && existingStored.body().isSecret()
+                        && existingStored.body().encryptedContent() != null) {
+                    return new RequestConfig.BodyConfig(
+                            contentType, null, true, existingStored.body().encryptedContent());
+                }
+                throw new MonitorValidationException(
+                        "Secret body content must not be null or redacted placeholder without an existing secret body");
+            }
+            validateBodyLength(content);
             return new RequestConfig.BodyConfig(contentType, null, true, encrypt(content));
         }
-        return new RequestConfig.BodyConfig(contentType, content, isSecret, null);
+
+        if (allowUpdate
+                && existingStored != null
+                && existingStored.body() != null
+                && existingStored.body().isSecret()
+                && RequestConfigView.REDACTED_VALUE.equals(content)) {
+            throw new MonitorValidationException(
+                    "Cannot clear secret flag while submitting redacted placeholder for body");
+        }
+        if (content != null) {
+            validateBodyLength(content);
+        }
+        return new RequestConfig.BodyConfig(contentType, content, false, null);
+    }
+
+    private static void validateBodyLength(String content) {
+        if (content.getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
+            throw new MonitorValidationException("Request body exceeds maximum allowed size of 64 KB");
+        }
     }
 
     private RequestConfig.AuthConfig encryptAuth(RequestConfigInput.AuthInput input) {
-        if (input == null || input.type() == null || input.type() == RequestConfig.AuthType.NONE) {
-            return RequestConfig.AuthConfig.none();
+        if (input == null || input.type() == null) {
+            return null;
         }
         return switch (input.type()) {
             case NONE -> RequestConfig.AuthConfig.none();
             case BEARER -> {
-                if (input.token() == null || input.token().isBlank()) {
-                    throw new MonitorValidationException("BEARER auth requires a non-blank token");
+                if (isBlankOrRedacted(input.token())) {
+                    throw new MonitorValidationException("BEARER auth requires a non-blank, non-redacted token");
                 }
                 validateBoundedSingleLine(input.token(), MAX_AUTH_CREDENTIAL_LENGTH, "BEARER token");
                 yield new RequestConfig.AuthConfig(
@@ -322,8 +490,8 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
                 );
             }
             case BASIC -> {
-                if (input.username() == null || input.username().isBlank() || input.password() == null) {
-                    throw new MonitorValidationException("BASIC auth requires username and password");
+                if (isBlankOrRedacted(input.username()) || isBlankOrRedacted(input.password())) {
+                    throw new MonitorValidationException("BASIC auth requires non-blank, non-redacted username and password");
                 }
                 validateBoundedSingleLine(input.username(), MAX_AUTH_CREDENTIAL_LENGTH, "BASIC username");
                 validateBoundedSingleLine(input.password(), MAX_AUTH_CREDENTIAL_LENGTH, "BASIC password");
@@ -339,14 +507,10 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
             }
             case API_KEY -> {
                 if (input.apiKeyName() == null || input.apiKeyName().isBlank()
-                        || input.apiKeyValue() == null || input.apiKeyValue().isBlank()) {
-                    throw new MonitorValidationException("API_KEY auth requires apiKeyName and apiKeyValue");
+                        || isBlankOrRedacted(input.apiKeyValue())) {
+                    throw new MonitorValidationException("API_KEY auth requires apiKeyName and non-redacted apiKeyValue");
                 }
-                if (containsCrlfOrNull(input.apiKeyName())) {
-                    throw new MonitorValidationException("apiKeyName must not contain CR, LF, or NUL characters");
-                }
-                String trimmedKeyName = input.apiKeyName().trim();
-                validateBoundedSingleLine(trimmedKeyName, MAX_API_KEY_NAME_LENGTH, "apiKeyName");
+                String trimmedKeyName = validateApiKeyName(input.apiKeyName());
                 validateBoundedSingleLine(input.apiKeyValue(), MAX_AUTH_CREDENTIAL_LENGTH, "apiKeyValue");
                 RequestConfig.ApiKeyLocation location = input.apiKeyIn() == null
                         ? RequestConfig.ApiKeyLocation.HEADER
@@ -362,6 +526,113 @@ public class AesGcmRequestConfigEncryptor implements RequestConfigEncryptor {
                 );
             }
         };
+    }
+
+    private RequestConfig.AuthConfig encryptAuthForUpdate(
+            RequestConfigInput.AuthInput input,
+            RequestConfig existingStored,
+            RequestConfig inheritedDefaults) {
+        if (input == null || input.type() == null) {
+            return null;
+        }
+        if (existingStored != null
+                && existingStored.auth() != null
+                && existingStored.auth().type() == input.type()) {
+            RequestConfig.AuthConfig existingAuth = existingStored.auth();
+            return switch (input.type()) {
+                case NONE -> RequestConfig.AuthConfig.none();
+                case BEARER -> new RequestConfig.AuthConfig(
+                        RequestConfig.AuthType.BEARER,
+                        resolveUpdatedSecretEnvelope(input.token(), existingAuth.token(), "BEARER token"),
+                        null,
+                        null,
+                        null,
+                        null,
+                        null
+                );
+                case BASIC -> new RequestConfig.AuthConfig(
+                        RequestConfig.AuthType.BASIC,
+                        null,
+                        resolveUpdatedSecretEnvelope(input.username(), existingAuth.username(), "BASIC username"),
+                        resolveUpdatedSecretEnvelope(input.password(), existingAuth.password(), "BASIC password"),
+                        null,
+                        null,
+                        null
+                );
+                case API_KEY -> {
+                    String trimmedKeyName = (input.apiKeyName() == null || input.apiKeyName().isBlank())
+                            ? existingAuth.apiKeyName()
+                            : validateApiKeyName(input.apiKeyName());
+                    if (trimmedKeyName == null || trimmedKeyName.isBlank()) {
+                        throw new MonitorValidationException("API_KEY auth requires apiKeyName and apiKeyValue");
+                    }
+                    RequestConfig.ApiKeyLocation location = input.apiKeyIn() != null
+                            ? input.apiKeyIn()
+                            : (existingAuth.apiKeyIn() != null
+                                    ? existingAuth.apiKeyIn()
+                                    : RequestConfig.ApiKeyLocation.HEADER);
+                    yield new RequestConfig.AuthConfig(
+                            RequestConfig.AuthType.API_KEY,
+                            null,
+                            null,
+                            null,
+                            trimmedKeyName,
+                            location,
+                            resolveUpdatedSecretEnvelope(input.apiKeyValue(), existingAuth.apiKeyValue(), "apiKeyValue")
+                    );
+                }
+            };
+        }
+
+        if ((existingStored == null || existingStored.auth() == null)
+                && inheritedDefaults != null
+                && inheritedDefaults.auth() != null
+                && inheritedDefaults.auth().type() == input.type()
+                && isUniformRedactedInheritedAuth(input, inheritedDefaults.auth())) {
+            return null;
+        }
+
+        return encryptAuth(input);
+    }
+
+    private RequestConfig.EncryptedEnvelope resolveUpdatedSecretEnvelope(
+            String supplied,
+            RequestConfig.EncryptedEnvelope existingEnvelope,
+            String fieldName) {
+        if (isBlankOrRedacted(supplied)) {
+            if (existingEnvelope == null) {
+                throw new MonitorValidationException(fieldName + " is required");
+            }
+            return existingEnvelope;
+        }
+        validateBoundedSingleLine(supplied, MAX_AUTH_CREDENTIAL_LENGTH, fieldName);
+        return encrypt(supplied);
+    }
+
+    private static boolean isUniformRedactedInheritedAuth(
+            RequestConfigInput.AuthInput input,
+            RequestConfig.AuthConfig defaultAuth) {
+        return switch (input.type()) {
+            case NONE -> false;
+            case BEARER -> isBlankOrRedacted(input.token());
+            case BASIC -> isBlankOrRedacted(input.username()) && isBlankOrRedacted(input.password());
+            case API_KEY -> isBlankOrRedacted(input.apiKeyValue())
+                    && (input.apiKeyName() == null || input.apiKeyName().trim().equals(defaultAuth.apiKeyName()))
+                    && (input.apiKeyIn() == null || input.apiKeyIn() == defaultAuth.apiKeyIn());
+        };
+    }
+
+    private static String validateApiKeyName(String apiKeyName) {
+        if (containsCrlfOrNull(apiKeyName)) {
+            throw new MonitorValidationException("apiKeyName must not contain CR, LF, or NUL characters");
+        }
+        String trimmedKeyName = apiKeyName.trim();
+        validateBoundedSingleLine(trimmedKeyName, MAX_API_KEY_NAME_LENGTH, "apiKeyName");
+        return trimmedKeyName;
+    }
+
+    private static boolean isBlankOrRedacted(String value) {
+        return value == null || value.isBlank() || RequestConfigView.REDACTED_VALUE.equals(value);
     }
 
     private RequestConfig.AssertionsConfig validateAssertions(RequestConfig.AssertionsConfig assertions) {

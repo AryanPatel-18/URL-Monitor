@@ -69,6 +69,15 @@ public class MonitorRequest {
     @Column(name = "is_active", nullable = false)
     private boolean active = true;
 
+    @Column(name = "inherits_monitor_defaults", nullable = false)
+    private boolean inheritsMonitorDefaults = false;
+
+    @Column(name = "inherits_default_interval", nullable = false)
+    private boolean inheritsDefaultInterval = false;
+
+    @Column(name = "inherits_default_timeout", nullable = false)
+    private boolean inheritsDefaultTimeout = false;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -226,6 +235,30 @@ public class MonitorRequest {
 
     public void setActive(boolean active) {
         this.active = active;
+    }
+
+    public boolean isInheritsMonitorDefaults() {
+        return inheritsMonitorDefaults;
+    }
+
+    public void setInheritsMonitorDefaults(boolean inheritsMonitorDefaults) {
+        this.inheritsMonitorDefaults = inheritsMonitorDefaults;
+    }
+
+    public boolean isInheritsDefaultInterval() {
+        return inheritsDefaultInterval;
+    }
+
+    public void setInheritsDefaultInterval(boolean inheritsDefaultInterval) {
+        this.inheritsDefaultInterval = inheritsDefaultInterval;
+    }
+
+    public boolean isInheritsDefaultTimeout() {
+        return inheritsDefaultTimeout;
+    }
+
+    public void setInheritsDefaultTimeout(boolean inheritsDefaultTimeout) {
+        this.inheritsDefaultTimeout = inheritsDefaultTimeout;
     }
 
     public Instant getCreatedAt() {

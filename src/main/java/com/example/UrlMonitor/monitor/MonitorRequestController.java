@@ -44,6 +44,16 @@ public class MonitorRequestController {
                 .body(monitorRequestService.createRequest(userId, monitorId, request));
     }
 
+    @PostMapping("/batch")
+    public ResponseEntity<List<MonitorRequestResponse>> createRequestsBatch(
+            @PathVariable UUID monitorId,
+            @Valid @RequestBody BatchCreateMonitorRequestsDto request,
+            Authentication authentication) {
+        UUID userId = MonitorController.extractUserId(authentication);
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(monitorRequestService.createRequestsBatch(userId, monitorId, request));
+    }
+
     @GetMapping
     public ResponseEntity<List<MonitorRequestResponse>> listRequests(
             @PathVariable UUID monitorId,

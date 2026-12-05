@@ -2,14 +2,19 @@ package com.example.UrlMonitor.messaging;
 
 import com.example.UrlMonitor.common.ProcessRoleProperties;
 import com.example.UrlMonitor.monitor.AesGcmRequestConfigEncryptor;
+import com.example.UrlMonitor.monitor.BatchCreateMonitorRequestsDto;
+import com.example.UrlMonitor.monitor.CreateMonitorRequest;
 import com.example.UrlMonitor.monitor.CreateMonitorRequestDto;
 import com.example.UrlMonitor.monitor.Monitor;
+import com.example.UrlMonitor.monitor.MonitorProperties;
 import com.example.UrlMonitor.monitor.MonitorRepository;
 import com.example.UrlMonitor.monitor.MonitorRequest;
 import com.example.UrlMonitor.monitor.MonitorRequestRepository;
 import com.example.UrlMonitor.monitor.MonitorRequestService;
+import com.example.UrlMonitor.monitor.MonitorService;
 import com.example.UrlMonitor.monitor.RequestConfig;
 import com.example.UrlMonitor.monitor.RequestConfigInput;
+import com.example.UrlMonitor.monitor.UpdateMonitorRequest;
 import com.example.UrlMonitor.observability.SchedulerMetrics;
 import com.example.UrlMonitor.outbox.OutboxEvent;
 import com.example.UrlMonitor.outbox.OutboxEventRepository;
@@ -433,6 +438,145 @@ class OutboxAndKafkaTests {
         assertThat(cappedDeleted).isEqualTo(500 * OutboxPublisher.DEFAULT_MAX_CLEANUP_BATCHES);
         verify(outboxEventRepository, times(3 + OutboxPublisher.DEFAULT_MAX_CLEANUP_BATCHES))
                 .deletePublishedOlderThan(expectedCutoff, 500);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void inlineCreateBatchCreateAndDefaultPropagationPersistNonSecretOutboxPayloads() {
+        MonitorRepository monitorRepository = mock(MonitorRepository.class);
+        MonitorRequestRepository monitorRequestRepository = mock(MonitorRequestRepository.class);
+        AesGcmRequestConfigEncryptor encryptor = new AesGcmRequestConfigEncryptor(1, "1:" + TEST_KEY);
+        MonitorProperties monitorProperties = new MonitorProperties();
+
+        MonitorService monitorService = new MonitorService(
+                monitorRepository, monitorRequestRepository, outboxEventRepository, encryptor, monitorProperties);
+        MonitorRequestService requestService = new MonitorRequestService(
+                monitorRepository, monitorRequestRepository, outboxEventRepository, encryptor, monitorProperties);
+
+        UUID userId = UUID.randomUUID();
+        UUID monitorId = UUID.randomUUID();
+        Monitor persistedMonitor = new Monitor(userId, "Payments", "https://pay.example.com", true);
+        persistedMonitor.setId(monitorId);
+
+        when(monitorRepository.saveAndFlush(any(Monitor.class))).thenAnswer(inv -> {
+            Monitor m = inv.getArgument(0);
+            m.setId(monitorId);
+            return m;
+        });
+        when(monitorRepository.findByIdForUpdate(monitorId)).thenReturn(Optional.of(persistedMonitor));
+        when(monitorRepository.save(any(Monitor.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(monitorRequestRepository.saveAllAndFlush(any())).thenAnswer(inv -> {
+            List<MonitorRequest> list = inv.getArgument(0);
+            for (MonitorRequest req : list) {
+                if (req.getId() == null) {
+                    req.setId(UUID.randomUUID());
+                }
+            }
+            return list;
+        });
+
+        RequestConfigInput defaultSecretConfig = new RequestConfigInput(
+                1,
+                List.of(new RequestConfigInput.HeaderInput("Authorization", "Bearer monitor-default-secret", false)),
+                null,
+                new RequestConfigInput.AuthInput(RequestConfig.AuthType.BEARER, "monitor-bearer-secret", null, null, null, null, null),
+                null
+        );
+        RequestConfigInput childSecretConfig = new RequestConfigInput(
+                1,
+                List.of(new RequestConfigInput.HeaderInput("X-Api-Key", "child-api-key-secret", true)),
+                new RequestConfigInput.BodyInput("application/json", "{\"secret\":\"child-body-secret\"}", true),
+                null,
+                null
+        );
+
+        // 1. Inline MonitorService.createMonitor
+        monitorService.createMonitor(
+                userId,
+                new CreateMonitorRequest(
+                        "Payments",
+                        "https://pay.example.com",
+                        true,
+                        120,
+                        4000,
+                        defaultSecretConfig,
+                        false,
+                        List.of(new CreateMonitorRequestDto(
+                                "Charge", "/charge", "POST", null, null, 200, null, 3, 2, childSecretConfig, true))
+                )
+        );
+
+        // 2. Batch creation via MonitorRequestService.createRequestsBatch
+        when(monitorRequestRepository.findAllByMonitorIdOrderByCreatedAtAsc(monitorId)).thenReturn(List.of());
+        requestService.createRequestsBatch(
+                userId,
+                monitorId,
+                new BatchCreateMonitorRequestsDto(List.of(
+                        new CreateMonitorRequestDto(
+                                "Refund", "/refund", "POST", null, null, 200, null, 3, 2, childSecretConfig, true)
+                ))
+        );
+
+        // 3. Default propagation via MonitorService.updateMonitor
+        MonitorRequest inheritingChild = new MonitorRequest();
+        inheritingChild.setId(UUID.randomUUID());
+        inheritingChild.setMonitorId(monitorId);
+        inheritingChild.setName("Charge");
+        inheritingChild.setPath("/charge");
+        inheritingChild.setRequestMethod("POST");
+        inheritingChild.setIntervalSeconds(120);
+        inheritingChild.setTimeoutMs(4000);
+        inheritingChild.setScheduleAnchorAt(clock.instant());
+        inheritingChild.setVersion(1L);
+        inheritingChild.setActive(true);
+        inheritingChild.setInheritsMonitorDefaults(true);
+        inheritingChild.setInheritsDefaultInterval(true);
+        inheritingChild.setInheritsDefaultTimeout(true);
+        when(monitorRequestRepository.findAllByMonitorIdOrderByCreatedAtAsc(monitorId))
+                .thenReturn(List.of(inheritingChild));
+
+        monitorService.updateMonitor(
+                userId,
+                monitorId,
+                new UpdateMonitorRequest(
+                        null,
+                        null,
+                        null,
+                        180,
+                        null,
+                        new RequestConfigInput(
+                                1,
+                                List.of(new RequestConfigInput.HeaderInput("Authorization", "Bearer rotated-monitor-secret", false)),
+                                null,
+                                null,
+                                null),
+                        null,
+                        null,
+                        null,
+                        null
+                )
+        );
+
+        ArgumentCaptor<List<OutboxEvent>> batchCaptor = ArgumentCaptor.forClass(List.class);
+        verify(outboxEventRepository, times(3)).saveAll(batchCaptor.capture());
+        List<OutboxEvent> allSaved = batchCaptor.getAllValues().stream().flatMap(List::stream).toList();
+        assertThat(allSaved).hasSize(3);
+        for (OutboxEvent event : allSaved) {
+            String json = objectMapper.writeValueAsString(event.getPayload());
+            assertThat(json).doesNotContain(
+                    "monitor-default-secret",
+                    "monitor-bearer-secret",
+                    "child-api-key-secret",
+                    "child-body-secret",
+                    "rotated-monitor-secret"
+            );
+            assertThat(event.getTopic()).isEqualTo(KafkaTopics.MONITOR_CONFIG_EVENTS);
+        }
+        assertThat(allSaved.get(0).getPayload().eventType()).isEqualTo(MonitorConfigEventType.REQUEST_CREATED);
+        assertThat(allSaved.get(1).getPayload().eventType()).isEqualTo(MonitorConfigEventType.REQUEST_CREATED);
+        assertThat(allSaved.get(2).getPayload().eventType()).isEqualTo(MonitorConfigEventType.REQUEST_UPDATED);
+        assertThat(allSaved.get(2).getPayload().version()).isEqualTo(2L);
+        assertThat(allSaved.get(2).getPayload().intervalSeconds()).isEqualTo(180);
     }
 
     private OutboxEvent newOutboxEvent(UUID monitorRequestId, long version, MonitorConfigEventType type) {

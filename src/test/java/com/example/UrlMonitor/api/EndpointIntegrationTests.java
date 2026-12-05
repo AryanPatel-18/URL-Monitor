@@ -1,9 +1,15 @@
 package com.example.UrlMonitor.api;
 
+import com.example.UrlMonitor.auth.EmailVerificationSender;
 import com.example.UrlMonitor.auth.JwtTokenProvider;
+import com.example.UrlMonitor.auth.LoggingEmailVerificationSender;
 import com.example.UrlMonitor.messaging.KafkaTopics;
 import com.example.UrlMonitor.messaging.MonitorConfigEvent;
 import com.example.UrlMonitor.messaging.MonitorConfigEventType;
+import com.example.UrlMonitor.monitor.DecryptedRequestConfig;
+import com.example.UrlMonitor.monitor.MonitorProperties;
+import com.example.UrlMonitor.monitor.RequestConfig;
+import com.example.UrlMonitor.monitor.RequestConfigEncryptor;
 import com.example.UrlMonitor.outbox.OutboxEvent;
 import com.example.UrlMonitor.outbox.OutboxEventRepository;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -41,6 +47,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -84,6 +91,20 @@ class EndpointIntegrationTests {
     @Autowired
     private PlatformTransactionManager transactionManager;
 
+    @Autowired
+    private MonitorProperties monitorProperties;
+
+    @Autowired
+    private RequestConfigEncryptor requestConfigEncryptor;
+
+    @Autowired
+    private EmailVerificationSender emailVerificationSender;
+
+    @org.junit.jupiter.api.BeforeEach
+    void ensureLoggingEmailSenderActive() {
+        assertThat(emailVerificationSender).isInstanceOf(LoggingEmailVerificationSender.class);
+    }
+
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -104,7 +125,9 @@ class EndpointIntegrationTests {
                     continue;
                 }
                 String key = line.substring(0, eqIdx).trim();
-                if ("SERVER_PORT".equals(key) || "SPRING_PROFILES_ACTIVE".equals(key)) {
+                if ("SERVER_PORT".equals(key)
+                        || "SPRING_PROFILES_ACTIVE".equals(key)
+                        || key.startsWith("MAIL_")) {
                     continue;
                 }
                 String value = stripQuotes(line.substring(eqIdx + 1).trim());
@@ -113,6 +136,13 @@ class EndpointIntegrationTests {
                 }
             }
         }
+        // Keep automated integration tests on LoggingEmailVerificationSender so real SMTP never mails synthetic test addresses
+        registry.add("spring.mail.host", () -> "");
+        registry.add("spring.mail.username", () -> "");
+        registry.add("spring.mail.password", () -> "");
+        registry.add("MAIL_USERNAME", () -> "");
+        registry.add("MAIL_PASSWORD", () -> "");
+        registry.add("management.health.mail.enabled", () -> "false");
         registry.add("monitor.outbox.poll-interval-ms", () -> "200");
     }
 
@@ -247,15 +277,40 @@ class EndpointIntegrationTests {
             );
             assertThat(reuseResp.statusCode()).isEqualTo(400);
 
-            // Also verify GET /api/v1/auth/verify-email consumes the initial token cleanly
-            HttpResponse<String> verifyGetResp = send(
+            // Initial token was revoked when resend-verification issued a fresh token -> 400 Bad Request
+            HttpResponse<String> revokedInitialResp = send(
                     "GET",
                     "/api/v1/auth/verify-email?token=" + initialToken,
                     null,
                     null
             );
-            assertThat(verifyGetResp.statusCode()).isEqualTo(200);
-            assertThat(redisTemplate.hasKey(REDIS_VERIFICATION_PREFIX + initialToken)).isFalse();
+            assertThat(revokedInitialResp.statusCode()).isEqualTo(400);
+
+            // Also verify GET /api/v1/auth/verify-email consumes a fresh active token cleanly
+            String getVerifyEmail = "it-get-verify-" + UUID.randomUUID() + "@example.com";
+            UUID getVerifyUserId = null;
+            try {
+                HttpResponse<String> getRegResp = send(
+                        "POST",
+                        "/api/v1/auth/register",
+                        Map.of("email", getVerifyEmail, "password", password),
+                        null
+                );
+                assertThat(getRegResp.statusCode()).isEqualTo(201);
+                getVerifyUserId = UUID.fromString(objectMapper.readTree(getRegResp.body()).path("userId").asString());
+                String getVerifyToken = findSingleVerificationTokenForUser(getVerifyUserId, Set.of());
+                HttpResponse<String> verifyGetResp = send(
+                        "GET",
+                        "/api/v1/auth/verify-email?token=" + getVerifyToken,
+                        null,
+                        null
+                );
+                assertThat(verifyGetResp.statusCode()).isEqualTo(200);
+                assertThat(objectMapper.readTree(verifyGetResp.body()).path("emailVerified").asBoolean()).isTrue();
+                assertThat(redisTemplate.hasKey(REDIS_VERIFICATION_PREFIX + getVerifyToken)).isFalse();
+            } finally {
+                cleanupTestData(getVerifyUserId, List.of());
+            }
 
             // 6. Login -> 200 with Bearer JWT (expiresInSeconds = 1800)
             HttpResponse<String> loginResp = send(
@@ -457,48 +512,73 @@ class EndpointIntegrationTests {
             awaitOutboxPublished(req1Id, 4L);
             awaitKafkaConfigEvent(consumer, req1Id, 4L, MonitorConfigEventType.REQUEST_UPDATED);
 
-            // 11. Create requests #2..#5 -> 201; 6th request -> 409 Conflict; delete request #5 -> 204
-            UUID req5Id = null;
-            for (int i = 2; i <= 5; i++) {
-                HttpResponse<String> createExtraResp = send(
-                        "POST",
-                        "/api/v1/monitors/" + monitorId + "/requests",
-                        Map.of(
-                                "name", "Check " + i,
-                                "path", "/status/20" + i,
-                                "requestMethod", "GET",
-                                "intervalSeconds", 60,
-                                "timeoutMs", 3000,
-                                "expectedStatusCode", 200
-                        ),
-                        jwt
-                );
-                assertThat(createExtraResp.statusCode()).isEqualTo(201);
-                UUID extraId = UUID.fromString(objectMapper.readTree(createExtraResp.body()).path("id").asString());
+            // 11. Create requests #2..#(max-1) via POST /requests/batch and #max via single POST /requests;
+            //     #(max+1) -> 409 Conflict; delete #max -> 204
+            int maxRequestsPerMonitor = monitorProperties.getMaxRequestsPerMonitor();
+            assertThat(maxRequestsPerMonitor).isEqualTo(20);
+
+            List<Map<String, Object>> batchEndpoints = new ArrayList<>();
+            for (int i = 2; i < maxRequestsPerMonitor; i++) {
+                batchEndpoints.add(Map.of(
+                        "name", "Check " + i,
+                        "path", "/status/20" + i,
+                        "requestMethod", "GET",
+                        "intervalSeconds", 60,
+                        "timeoutMs", 3000,
+                        "expectedStatusCode", 200
+                ));
+            }
+            HttpResponse<String> batchCreateResp = send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/requests/batch",
+                    Map.of("endpoints", batchEndpoints),
+                    jwt
+            );
+            assertThat(batchCreateResp.statusCode()).isEqualTo(201);
+            JsonNode batchCreatedJson = objectMapper.readTree(batchCreateResp.body());
+            assertThat(batchCreatedJson.isArray()).isTrue();
+            assertThat(batchCreatedJson).hasSize(maxRequestsPerMonitor - 2);
+            for (JsonNode item : batchCreatedJson) {
+                UUID extraId = UUID.fromString(item.path("id").asString());
                 createdRequestIds.add(extraId);
-                if (i == 5) {
-                    req5Id = extraId;
-                }
                 awaitOutboxPublished(extraId, 1L);
             }
 
-            HttpResponse<String> sixthReqResp = send(
+            HttpResponse<String> twentiethReqResp = send(
                     "POST",
                     "/api/v1/monitors/" + monitorId + "/requests",
-                    Map.of("name", "Sixth Check", "path", "/sixth", "requestMethod", "GET"),
+                    Map.of(
+                            "name", "Check " + maxRequestsPerMonitor,
+                            "path", "/status/2" + maxRequestsPerMonitor,
+                            "requestMethod", "GET",
+                            "intervalSeconds", 60,
+                            "timeoutMs", 3000,
+                            "expectedStatusCode", 200
+                    ),
                     jwt
             );
-            assertThat(sixthReqResp.statusCode()).isEqualTo(409);
+            assertThat(twentiethReqResp.statusCode()).isEqualTo(201);
+            UUID req20Id = UUID.fromString(objectMapper.readTree(twentiethReqResp.body()).path("id").asString());
+            createdRequestIds.add(req20Id);
+            awaitOutboxPublished(req20Id, 1L);
 
-            HttpResponse<String> deleteReq5Resp = send(
+            HttpResponse<String> twentyFirstReqResp = send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/requests",
+                    Map.of("name", "Overflow Check", "path", "/overflow-check", "requestMethod", "GET"),
+                    jwt
+            );
+            assertThat(twentyFirstReqResp.statusCode()).isEqualTo(409);
+
+            HttpResponse<String> deleteReq20Resp = send(
                     "DELETE",
-                    "/api/v1/monitors/" + monitorId + "/requests/" + req5Id,
+                    "/api/v1/monitors/" + monitorId + "/requests/" + req20Id,
                     null,
                     jwt
             );
-            assertThat(deleteReq5Resp.statusCode()).isEqualTo(204);
-            awaitOutboxPublished(req5Id, 2L);
-            awaitKafkaConfigEvent(consumer, req5Id, 2L, MonitorConfigEventType.REQUEST_DELETED);
+            assertThat(deleteReq20Resp.statusCode()).isEqualTo(204);
+            awaitOutboxPublished(req20Id, 2L);
+            awaitKafkaConfigEvent(consumer, req20Id, 2L, MonitorConfigEventType.REQUEST_DELETED);
 
             // 12. Delete parent monitor -> 204, writes REQUEST_DELETED outbox events before cascade delete
             HttpResponse<String> deleteMonitorResp = send(
@@ -542,7 +622,7 @@ class EndpointIntegrationTests {
     }
 
     @Test
-    void crossUserAccessReturns403IdorAndConcurrentFiveRequestLimitIsEnforced() throws Exception {
+    void crossUserAccessReturns403IdorAndConcurrentTwentyRequestLimitIsEnforced() throws Exception {
         UUID userA = null;
         UUID userB = null;
         List<UUID> createdRequestIds = new ArrayList<>();
@@ -575,16 +655,39 @@ class EndpointIntegrationTests {
                     Map.of("name", "Injected", "path", "/health", "requestMethod", "GET"),
                     sessionB.jwt()
             ).statusCode()).isEqualTo(403);
+            assertThat(send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/requests/batch",
+                    Map.of("endpoints", List.of(Map.of("name", "Injected Batch", "path", "/health-batch", "requestMethod", "GET"))),
+                    sessionB.jwt()
+            ).statusCode()).isEqualTo(403);
+            assertThat(send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/test-all",
+                    null,
+                    sessionB.jwt()
+            ).statusCode()).isEqualTo(403);
 
-            // Seed 1 request, then race 8 concurrent POST /requests against the 5-request limit
+            // Seed 16 requests via batch, then race 8 concurrent POST /requests against the configurable 20-request limit
+            int maxRequestsPerMonitor = monitorProperties.getMaxRequestsPerMonitor();
+            assertThat(maxRequestsPerMonitor).isEqualTo(20);
+            int seedCount = maxRequestsPerMonitor - 4;
+            List<Map<String, Object>> seedEndpoints = new ArrayList<>(seedCount);
+            for (int i = 0; i < seedCount; i++) {
+                seedEndpoints.add(Map.of("name", "Seed Check " + i, "path", "/seed-" + i, "requestMethod", "GET"));
+            }
             HttpResponse<String> seedResp = send(
                     "POST",
-                    "/api/v1/monitors/" + monitorId + "/requests",
-                    Map.of("name", "Seed Check", "path", "/seed", "requestMethod", "GET"),
+                    "/api/v1/monitors/" + monitorId + "/requests/batch",
+                    Map.of("endpoints", seedEndpoints),
                     sessionA.jwt()
             );
             assertThat(seedResp.statusCode()).isEqualTo(201);
-            createdRequestIds.add(UUID.fromString(objectMapper.readTree(seedResp.body()).path("id").asString()));
+            JsonNode seedJson = objectMapper.readTree(seedResp.body());
+            assertThat(seedJson).hasSize(seedCount);
+            for (JsonNode item : seedJson) {
+                createdRequestIds.add(UUID.fromString(item.path("id").asString()));
+            }
 
             int threads = 8;
             CountDownLatch ready = new CountDownLatch(threads);
@@ -619,7 +722,7 @@ class EndpointIntegrationTests {
                     } else if (resp.statusCode() == 409) {
                         conflictCount++;
                     } else {
-                        throw new AssertionError("Unexpected status during 5-request race: " + resp.statusCode() + " body=" + resp.body());
+                        throw new AssertionError("Unexpected status during 20-request race: " + resp.statusCode() + " body=" + resp.body());
                     }
                 }
                 assertThat(createdCount).isEqualTo(4);
@@ -631,10 +734,515 @@ class EndpointIntegrationTests {
                     Integer.class,
                     monitorId
             );
-            assertThat(dbCount).isEqualTo(5);
+            assertThat(dbCount).isEqualTo(maxRequestsPerMonitor);
         } finally {
             cleanupTestData(userA, createdRequestIds);
             cleanupTestData(userB, List.of());
+        }
+    }
+
+    @Test
+    void atomicCreateMonitorDefaultsNonDestructivePutUpsertAndOutboxPropagation() throws Exception {
+        UUID userId = null;
+        List<UUID> createdRequestIds = new ArrayList<>();
+
+        String defaultHeaderSecret = "default-header-secret-051";
+        String defaultBearerSecret = "default-bearer-secret-051";
+        String updatedDefaultHeaderSecret = "updated-default-header-051";
+        String basicUserSecret = "basic-user-secret-051";
+        String basicPassSecret = "basic-pass-secret-051";
+
+        try (KafkaConsumer<String, String> consumer = createConfigEventsConsumer()) {
+            UserSession session = registerVerifyAndLogin("it-phase51-upsert-" + UUID.randomUUID() + "@example.com");
+            userId = session.userId();
+
+            // Secondary monitor used to verify cross-monitor endpoint id rejection (404)
+            HttpResponse<String> otherMonitorResp = send(
+                    "POST",
+                    "/api/v1/monitors",
+                    Map.of(
+                            "name", "Other Monitor",
+                            "url", "https://example.org",
+                            "endpoints", List.of(Map.of(
+                                    "name", "Other Endpoint",
+                                    "path", "/other-health",
+                                    "requestMethod", "GET"
+                            ))
+                    ),
+                    session.jwt()
+            );
+            assertThat(otherMonitorResp.statusCode()).isEqualTo(201);
+            JsonNode otherMonitorJson = objectMapper.readTree(otherMonitorResp.body());
+            UUID otherEndpointId = UUID.fromString(
+                    otherMonitorJson.path("endpoints").get(0).path("id").asString());
+            createdRequestIds.add(otherEndpointId);
+
+            // (a) Atomic POST /api/v1/monitors with defaults + syncScheduleAnchor=true + inline endpoints[]
+            Map<String, Object> createPayload = new LinkedHashMap<>();
+            createPayload.put("name", "Atomic Defaults Monitor");
+            createPayload.put("url", "https://example.com");
+            createPayload.put("isActive", true);
+            createPayload.put("defaultIntervalSeconds", 120);
+            createPayload.put("defaultTimeoutMs", 3500);
+            createPayload.put("syncScheduleAnchor", true);
+            createPayload.put("defaultRequestConfig", Map.of(
+                    "schemaVersion", 1,
+                    "headers", List.of(
+                            Map.of("name", "X-Default-Secret", "value", defaultHeaderSecret, "isSecret", true),
+                            Map.of("name", "X-Default-Plain", "value", "default-plain-val", "isSecret", false)
+                    ),
+                    "auth", Map.of(
+                            "type", "BEARER",
+                            "token", defaultBearerSecret
+                    )
+            ));
+            createPayload.put("endpoints", List.of(
+                    Map.of(
+                            "name", "Inherited Check",
+                            "path", "/api/inherited",
+                            "requestMethod", "GET"
+                    ),
+                    Map.of(
+                            "name", "OptOut Check",
+                            "path", "/api/optout",
+                            "requestMethod", "POST",
+                            "intervalSeconds", 180,
+                            "timeoutMs", 2500,
+                            "inheritsMonitorDefaults", false,
+                            "requestConfig", Map.of(
+                                    "schemaVersion", 1,
+                                    "auth", Map.of(
+                                            "type", "BASIC",
+                                            "username", basicUserSecret,
+                                            "password", basicPassSecret
+                                    )
+                            )
+                    )
+            ));
+
+            HttpResponse<String> createResp = send("POST", "/api/v1/monitors", createPayload, session.jwt());
+            assertThat(createResp.statusCode()).isEqualTo(201);
+            assertThat(createResp.body()).doesNotContain(
+                    defaultHeaderSecret, defaultBearerSecret, basicUserSecret, basicPassSecret);
+
+            JsonNode createJson = objectMapper.readTree(createResp.body());
+            UUID monitorId = UUID.fromString(createJson.path("id").asString());
+            assertThat(createJson.path("defaultIntervalSeconds").asInt()).isEqualTo(120);
+            assertThat(createJson.path("defaultTimeoutMs").asInt()).isEqualTo(3500);
+            assertThat(createJson.path("syncScheduleAnchor").asBoolean()).isTrue();
+            Instant sharedAnchor = Instant.parse(createJson.path("sharedAnchorAt").asString());
+
+            JsonNode defaultCfgView = createJson.path("defaultRequestConfig");
+            assertThat(defaultCfgView.path("headers").get(0).path("value").asString()).isEqualTo("********");
+            assertThat(defaultCfgView.path("headers").get(1).path("value").asString()).isEqualTo("default-plain-val");
+            assertThat(defaultCfgView.path("auth").path("type").asString()).isEqualTo("BEARER");
+            assertThat(defaultCfgView.path("auth").path("maskedCredential").asString()).isEqualTo("********");
+
+            JsonNode createdEndpoints = createJson.path("endpoints");
+            assertThat(createdEndpoints).hasSize(2);
+            JsonNode ep1Json = findEndpointNodeByPath(createdEndpoints, "/api/inherited");
+            JsonNode ep2Json = findEndpointNodeByPath(createdEndpoints, "/api/optout");
+            UUID ep1Id = UUID.fromString(ep1Json.path("id").asString());
+            UUID ep2Id = UUID.fromString(ep2Json.path("id").asString());
+            createdRequestIds.add(ep1Id);
+            createdRequestIds.add(ep2Id);
+
+            assertThat(ep1Json.path("intervalSeconds").asInt()).isEqualTo(120);
+            assertThat(ep1Json.path("timeoutMs").asInt()).isEqualTo(3500);
+            assertThat(ep1Json.path("inheritsMonitorDefaults").asBoolean()).isTrue();
+            assertThat(ep1Json.path("inheritsDefaultInterval").asBoolean()).isTrue();
+            assertThat(ep1Json.path("inheritsDefaultTimeout").asBoolean()).isTrue();
+            assertThat(Instant.parse(ep1Json.path("scheduleAnchorAt").asString())).isEqualTo(sharedAnchor);
+            assertThat(ep1Json.path("requestConfig").path("auth").path("type").asString()).isEqualTo("BEARER");
+
+            assertThat(ep2Json.path("intervalSeconds").asInt()).isEqualTo(180);
+            assertThat(ep2Json.path("timeoutMs").asInt()).isEqualTo(2500);
+            assertThat(ep2Json.path("inheritsMonitorDefaults").asBoolean()).isFalse();
+            assertThat(Instant.parse(ep2Json.path("scheduleAnchorAt").asString())).isEqualTo(sharedAnchor);
+
+            // Verify PostgreSQL monitors.default_request_config stores AES-256-GCM envelopes and zero plaintext
+            String storedDefaultCfgText = jdbcTemplate.queryForObject(
+                    "SELECT default_request_config::text FROM monitors WHERE id = ?",
+                    String.class,
+                    monitorId
+            );
+            assertThat(storedDefaultCfgText)
+                    .isNotBlank()
+                    .doesNotContain(defaultHeaderSecret, defaultBearerSecret);
+            JsonNode storedDefaultCfgJson = objectMapper.readTree(storedDefaultCfgText);
+            JsonNode defaultHdrEnv = storedDefaultCfgJson.path("headers").get(0).path("encryptedValue");
+            assertThat(defaultHdrEnv.path("keyVersion").asInt()).isGreaterThanOrEqualTo(1);
+            assertThat(defaultHdrEnv.path("iv").asString()).isNotBlank();
+            assertThat(defaultHdrEnv.path("ciphertext").asString()).isNotBlank();
+            assertThat(storedDefaultCfgJson.path("auth").path("token").path("ciphertext").asString()).isNotBlank();
+
+            awaitOutboxPublished(ep1Id, 1L);
+            awaitOutboxPublished(ep2Id, 1L);
+            Map<ExpectedConfigEvent, MonitorConfigEvent> createEvents = awaitKafkaConfigEvents(
+                    consumer,
+                    List.of(
+                            new ExpectedConfigEvent(ep1Id, 1L, MonitorConfigEventType.REQUEST_CREATED),
+                            new ExpectedConfigEvent(ep2Id, 1L, MonitorConfigEventType.REQUEST_CREATED)
+                    ),
+                    defaultHeaderSecret, defaultBearerSecret, basicUserSecret, basicPassSecret
+            );
+            assertThat(createEvents.get(new ExpectedConfigEvent(ep1Id, 1L, MonitorConfigEventType.REQUEST_CREATED))
+                    .scheduleAnchorAt()).isEqualTo(sharedAnchor);
+            assertThat(createEvents.get(new ExpectedConfigEvent(ep2Id, 1L, MonitorConfigEventType.REQUEST_CREATED))
+                    .scheduleAnchorAt()).isEqualTo(sharedAnchor);
+
+            // (b) PUT /api/v1/monitors/{id} non-destructive upsert & validation guards
+            // b1. endpoints == null preserves children without bumping versions
+            HttpResponse<String> metaPutResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    Map.of("name", "Atomic Defaults Monitor Renamed"),
+                    session.jwt()
+            );
+            assertThat(metaPutResp.statusCode()).isEqualTo(200);
+            JsonNode metaPutJson = objectMapper.readTree(metaPutResp.body());
+            assertThat(metaPutJson.path("endpoints")).hasSize(2);
+            assertThat(findEndpointNodeById(metaPutJson.path("endpoints"), ep1Id).path("version").asLong()).isEqualTo(1L);
+            assertThat(findEndpointNodeById(metaPutJson.path("endpoints"), ep2Id).path("version").asLong()).isEqualTo(1L);
+
+            // b2. Reject "********" placeholder with 422 on new secret creation
+            HttpResponse<String> redactedNewSecretPostResp = send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/requests",
+                    Map.of(
+                            "name", "Redacted New Post",
+                            "path", "/bad-redacted-post",
+                            "requestMethod", "GET",
+                            "requestConfig", Map.of(
+                                    "schemaVersion", 1,
+                                    "headers", List.of(Map.of(
+                                            "name", "Authorization",
+                                            "value", "********",
+                                            "isSecret", true
+                                    ))
+                            )
+                    ),
+                    session.jwt()
+            );
+            assertThat(redactedNewSecretPostResp.statusCode()).isEqualTo(422);
+
+            HttpResponse<String> redactedNewSecretPutResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    Map.of("endpoints", List.of(Map.of(
+                            "name", "Redacted New Put",
+                            "path", "/bad-redacted-put",
+                            "requestMethod", "GET",
+                            "requestConfig", Map.of(
+                                    "schemaVersion", 1,
+                                    "auth", Map.of(
+                                            "type", "BASIC",
+                                            "username", "********",
+                                            "password", "plain-pass"
+                                    )
+                            )
+                    ))),
+                    session.jwt()
+            );
+            assertThat(redactedNewSecretPutResp.statusCode()).isEqualTo(422);
+
+            // b3. Reject duplicate id (422), cross-monitor id (404), and missing-id duplicate (normalizedPath, normalizedMethod) (422)
+            HttpResponse<String> duplicateIdPutResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    Map.of("endpoints", List.of(
+                            Map.of("id", ep1Id, "name", "Dup 1"),
+                            Map.of("id", ep1Id, "name", "Dup 2")
+                    )),
+                    session.jwt()
+            );
+            assertThat(duplicateIdPutResp.statusCode()).isEqualTo(422);
+
+            HttpResponse<String> crossMonitorIdPutResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    Map.of("endpoints", List.of(
+                            Map.of("id", otherEndpointId, "name", "Cross Monitor")
+                    )),
+                    session.jwt()
+            );
+            assertThat(crossMonitorIdPutResp.statusCode()).isEqualTo(404);
+
+            HttpResponse<String> duplicatePathMethodPutResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    Map.of("endpoints", List.of(
+                            Map.of("name", "Duplicate Endpoint", "path", "/api/inherited", "requestMethod", "get")
+                    )),
+                    session.jwt()
+            );
+            assertThat(duplicatePathMethodPutResp.statusCode()).isEqualTo(422);
+
+            // b4. Non-destructive upsert: omit ep1 (preserved + receives updated defaultIntervalSeconds=240),
+            //     update ep2 by id preserving "********" BASIC username & password, create ep3 (id == null)
+            Map<String, Object> upsertPayload = new LinkedHashMap<>();
+            upsertPayload.put("defaultIntervalSeconds", 240);
+            upsertPayload.put("endpoints", List.of(
+                    Map.of(
+                            "id", ep2Id,
+                            "name", "OptOut Check Updated",
+                            "requestConfig", Map.of(
+                                    "schemaVersion", 1,
+                                    "auth", Map.of(
+                                            "type", "BASIC",
+                                            "username", "********",
+                                            "password", "********"
+                                    )
+                            )
+                    ),
+                    Map.of(
+                            "name", "Added Via Put",
+                            "path", "/api/added-via-put",
+                            "requestMethod", "GET"
+                    )
+            ));
+
+            HttpResponse<String> upsertResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    upsertPayload,
+                    session.jwt()
+            );
+            assertThat(upsertResp.statusCode()).isEqualTo(200);
+            assertThat(upsertResp.body()).doesNotContain(
+                    defaultHeaderSecret, defaultBearerSecret, basicUserSecret, basicPassSecret);
+
+            JsonNode upsertJson = objectMapper.readTree(upsertResp.body());
+            JsonNode upsertedEndpoints = upsertJson.path("endpoints");
+            assertThat(upsertedEndpoints).hasSize(3);
+
+            JsonNode ep1AfterUpsert = findEndpointNodeById(upsertedEndpoints, ep1Id);
+            JsonNode ep2AfterUpsert = findEndpointNodeById(upsertedEndpoints, ep2Id);
+            JsonNode ep3AfterUpsert = findEndpointNodeByPath(upsertedEndpoints, "/api/added-via-put");
+            UUID ep3Id = UUID.fromString(ep3AfterUpsert.path("id").asString());
+            createdRequestIds.add(ep3Id);
+
+            assertThat(UUID.fromString(ep1AfterUpsert.path("id").asString())).isEqualTo(ep1Id);
+            assertThat(ep1AfterUpsert.path("intervalSeconds").asInt()).isEqualTo(240);
+            assertThat(ep1AfterUpsert.path("version").asLong()).isEqualTo(2L);
+
+            assertThat(UUID.fromString(ep2AfterUpsert.path("id").asString())).isEqualTo(ep2Id);
+            assertThat(ep2AfterUpsert.path("name").asString()).isEqualTo("OptOut Check Updated");
+            assertThat(ep2AfterUpsert.path("version").asLong()).isEqualTo(2L);
+
+            assertThat(ep3AfterUpsert.path("name").asString()).isEqualTo("Added Via Put");
+            assertThat(ep3AfterUpsert.path("intervalSeconds").asInt()).isEqualTo(240);
+            assertThat(ep3AfterUpsert.path("version").asLong()).isEqualTo(1L);
+
+            // Verify BASIC username & password encrypted envelopes were preserved in DB (never overwritten with "********")
+            String ep2StoredCfgText = jdbcTemplate.queryForObject(
+                    "SELECT request_config::text FROM monitor_requests WHERE id = ?",
+                    String.class,
+                    ep2Id
+            );
+            assertThat(ep2StoredCfgText).isNotBlank().doesNotContain("********", basicUserSecret, basicPassSecret);
+            RequestConfig ep2StoredCfg = objectMapper.readValue(ep2StoredCfgText, RequestConfig.class);
+            DecryptedRequestConfig ep2Decrypted = requestConfigEncryptor.decryptForExecution(ep2StoredCfg);
+            assertThat(ep2Decrypted.auth().username()).isEqualTo(basicUserSecret);
+            assertThat(ep2Decrypted.auth().password()).isEqualTo(basicPassSecret);
+
+            awaitOutboxPublished(ep1Id, 2L);
+            awaitOutboxPublished(ep2Id, 2L);
+            awaitOutboxPublished(ep3Id, 1L);
+            awaitKafkaConfigEvents(
+                    consumer,
+                    List.of(
+                            new ExpectedConfigEvent(ep1Id, 2L, MonitorConfigEventType.REQUEST_UPDATED),
+                            new ExpectedConfigEvent(ep2Id, 2L, MonitorConfigEventType.REQUEST_UPDATED),
+                            new ExpectedConfigEvent(ep3Id, 1L, MonitorConfigEventType.REQUEST_CREATED)
+                    ),
+                    defaultHeaderSecret, defaultBearerSecret, basicUserSecret, basicPassSecret
+            );
+
+            // b5. Multi-mutation PUT emits exactly ONE consolidated version++ outbox event per affected child
+            Map<String, Object> consolidatedPutPayload = new LinkedHashMap<>();
+            consolidatedPutPayload.put("isActive", false);
+            consolidatedPutPayload.put("defaultIntervalSeconds", 300);
+            consolidatedPutPayload.put("defaultRequestConfig", Map.of(
+                    "schemaVersion", 1,
+                    "headers", List.of(
+                            Map.of("name", "X-Default-Secret", "value", updatedDefaultHeaderSecret, "isSecret", true)
+                    ),
+                    "auth", Map.of(
+                            "type", "BEARER",
+                            "token", "********"
+                    )
+            ));
+            consolidatedPutPayload.put("endpoints", List.of(
+                    Map.of(
+                            "id", ep1Id,
+                            "name", "Inherited Check Consolidated"
+                    )
+            ));
+
+            HttpResponse<String> consolidatedPutResp = send(
+                    "PUT",
+                    "/api/v1/monitors/" + monitorId,
+                    consolidatedPutPayload,
+                    session.jwt()
+            );
+            assertThat(consolidatedPutResp.statusCode()).isEqualTo(200);
+            JsonNode consolidatedJson = objectMapper.readTree(consolidatedPutResp.body());
+            JsonNode ep1AfterConsolidated = findEndpointNodeById(consolidatedJson.path("endpoints"), ep1Id);
+            assertThat(ep1AfterConsolidated.path("version").asLong()).isEqualTo(3L);
+            assertThat(ep1AfterConsolidated.path("intervalSeconds").asInt()).isEqualTo(300);
+            assertThat(ep1AfterConsolidated.path("effectiveActive").asBoolean()).isFalse();
+
+            Integer ep1Version3OutboxCount = jdbcTemplate.queryForObject(
+                    "SELECT count(*) FROM outbox_events WHERE aggregate_id = ? AND aggregate_version = 3",
+                    Integer.class,
+                    ep1Id
+            );
+            assertThat(ep1Version3OutboxCount).isEqualTo(1);
+            Integer ep1Above3OutboxCount = jdbcTemplate.queryForObject(
+                    "SELECT count(*) FROM outbox_events WHERE aggregate_id = ? AND aggregate_version > 3",
+                    Integer.class,
+                    ep1Id
+            );
+            assertThat(ep1Above3OutboxCount).isZero();
+
+            awaitOutboxPublished(ep1Id, 3L);
+            awaitKafkaConfigEvents(
+                    consumer,
+                    List.of(new ExpectedConfigEvent(ep1Id, 3L, MonitorConfigEventType.REQUEST_PAUSED)),
+                    defaultHeaderSecret, updatedDefaultHeaderSecret, defaultBearerSecret, basicUserSecret, basicPassSecret
+            );
+        } finally {
+            cleanupTestData(userId, createdRequestIds);
+        }
+    }
+
+    @Test
+    void testAllEndpointsEnforcesSsrfScrubsSecretsAndLeavesMonitoringTablesUntouched() throws Exception {
+        UUID userId = null;
+        List<UUID> createdRequestIds = new ArrayList<>();
+
+        String defaultBearerSecret = "test-all-default-bearer-secret-999";
+        String childHeaderSecret = "test-all-child-header-secret-888";
+
+        try {
+            UserSession session = registerVerifyAndLogin("it-test-all-" + UUID.randomUUID() + "@example.com");
+            userId = session.userId();
+
+            // Create dedicated monitor with intervalSeconds = 3600 so background MONITOR_ROLE=all scheduler ticks
+            // never fire on these endpoints during the test window.
+            Map<String, Object> createPayload = new LinkedHashMap<>();
+            createPayload.put("name", "Test-All Isolation Monitor");
+            createPayload.put("url", "https://example.com");
+            createPayload.put("isActive", true);
+            createPayload.put("defaultIntervalSeconds", 3600);
+            createPayload.put("defaultRequestConfig", Map.of(
+                    "schemaVersion", 1,
+                    "auth", Map.of(
+                            "type", "BEARER",
+                            "token", defaultBearerSecret
+                    )
+            ));
+            createPayload.put("endpoints", List.of(
+                    Map.of(
+                            "name", "Active POST Endpoint",
+                            "path", "/active-check",
+                            "requestMethod", "POST",
+                            "intervalSeconds", 3600,
+                            "isActive", true,
+                            "inheritsMonitorDefaults", true,
+                            "requestConfig", Map.of(
+                                    "schemaVersion", 1,
+                                    "headers", List.of(Map.of(
+                                            "name", "X-Child-Secret",
+                                            "value", childHeaderSecret,
+                                            "isSecret", true
+                                    ))
+                            )
+                    ),
+                    Map.of(
+                            "name", "Inactive GET Endpoint",
+                            "path", "/inactive-check",
+                            "requestMethod", "GET",
+                            "intervalSeconds", 3600,
+                            "isActive", false,
+                            "inheritsMonitorDefaults", true
+                    )
+            ));
+
+            HttpResponse<String> createResp = send("POST", "/api/v1/monitors", createPayload, session.jwt());
+            assertThat(createResp.statusCode()).isEqualTo(201);
+            JsonNode createJson = objectMapper.readTree(createResp.body());
+            UUID monitorId = UUID.fromString(createJson.path("id").asString());
+            UUID activeEndpointId = UUID.fromString(
+                    findEndpointNodeByPath(createJson.path("endpoints"), "/active-check").path("id").asString());
+            UUID inactiveEndpointId = UUID.fromString(
+                    findEndpointNodeByPath(createJson.path("endpoints"), "/inactive-check").path("id").asString());
+            List<UUID> endpointIds = List.of(activeEndpointId, inactiveEndpointId);
+            createdRequestIds.addAll(endpointIds);
+
+            awaitOutboxPublished(activeEndpointId, 1L);
+            awaitOutboxPublished(inactiveEndpointId, 1L);
+            int preTestAllOutboxCount = countRowsByEndpointIds("outbox_events", "aggregate_id", endpointIds);
+            assertThat(preTestAllOutboxCount).isEqualTo(2);
+
+            // Point monitor URL directly to loopback in PostgreSQL to verify testAllHttpCheckExecutor SsrfValidator
+            jdbcTemplate.update("UPDATE monitors SET url = ? WHERE id = ?", "http://127.0.0.1/test-all", monitorId);
+
+            // Default ?includeInactive=false runs only the active endpoint
+            HttpResponse<String> activeOnlyResp = send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/test-all",
+                    null,
+                    session.jwt()
+            );
+            assertThat(activeOnlyResp.statusCode()).isEqualTo(200);
+            assertThat(activeOnlyResp.body()).doesNotContain(defaultBearerSecret, childHeaderSecret);
+
+            JsonNode activeOnlyJson = objectMapper.readTree(activeOnlyResp.body());
+            assertThat(UUID.fromString(activeOnlyJson.path("monitorId").asString())).isEqualTo(monitorId);
+            assertThat(activeOnlyJson.path("totalEndpoints").asInt()).isEqualTo(1);
+            assertThat(activeOnlyJson.path("passedCount").asInt()).isZero();
+            assertThat(activeOnlyJson.path("failedCount").asInt()).isEqualTo(1);
+            assertThat(activeOnlyJson.path("results")).hasSize(1);
+            JsonNode activeResult = activeOnlyJson.path("results").get(0);
+            assertThat(UUID.fromString(activeResult.path("monitorRequestId").asString())).isEqualTo(activeEndpointId);
+            assertThat(activeResult.path("isSuccess").asBoolean()).isFalse();
+            assertThat(activeResult.path("errorType").asString()).isEqualTo("SSRF_BLOCKED");
+            assertThat(activeResult.path("errorMessage").asString()).doesNotContain(defaultBearerSecret, childHeaderSecret);
+            assertThat(activeResult.path("warnings")).isNotEmpty();
+            assertThat(activeResult.path("warnings").get(0).asString()).contains("non-idempotent");
+
+            // ?includeInactive=true runs both active and inactive endpoints
+            HttpResponse<String> includeInactiveResp = send(
+                    "POST",
+                    "/api/v1/monitors/" + monitorId + "/test-all?includeInactive=true",
+                    null,
+                    session.jwt()
+            );
+            assertThat(includeInactiveResp.statusCode()).isEqualTo(200);
+            assertThat(includeInactiveResp.body()).doesNotContain(defaultBearerSecret, childHeaderSecret);
+
+            JsonNode includeInactiveJson = objectMapper.readTree(includeInactiveResp.body());
+            assertThat(includeInactiveJson.path("totalEndpoints").asInt()).isEqualTo(2);
+            assertThat(includeInactiveJson.path("passedCount").asInt()).isZero();
+            assertThat(includeInactiveJson.path("failedCount").asInt()).isEqualTo(2);
+            assertThat(includeInactiveJson.path("results")).hasSize(2);
+            for (JsonNode res : includeInactiveJson.path("results")) {
+                assertThat(res.path("isSuccess").asBoolean()).isFalse();
+                assertThat(res.path("errorType").asString()).isEqualTo("SSRF_BLOCKED");
+                assertThat(res.path("errorMessage").asString()).doesNotContain(defaultBearerSecret, childHeaderSecret);
+            }
+
+            // Verify zero mutations scoped strictly to this monitor's monitor_request_ids
+            assertThat(countRowsByEndpointIds("monitor_request_results", "monitor_request_id", endpointIds)).isZero();
+            assertThat(countRowsByEndpointIds("incidents", "monitor_request_id", endpointIds)).isZero();
+            assertThat(countRowsByEndpointIds("monitor_request_incident_state", "monitor_request_id", endpointIds)).isZero();
+            assertThat(countRowsByEndpointIds("scheduler_checkpoints", "monitor_request_id", endpointIds)).isZero();
+            assertThat(countRowsByEndpointIds("outbox_events", "aggregate_id", endpointIds))
+                    .isEqualTo(preTestAllOutboxCount);
+        } finally {
+            cleanupTestData(userId, createdRequestIds);
         }
     }
 
@@ -844,6 +1452,70 @@ class EndpointIntegrationTests {
         }
         throw new AssertionError("Timed out waiting for Kafka MonitorConfigEvent monitorRequestId="
                 + monitorRequestId + ", version=" + expectedVersion + ", type=" + expectedType);
+    }
+
+    private record ExpectedConfigEvent(UUID monitorRequestId, long version, MonitorConfigEventType type) {
+    }
+
+    private Map<ExpectedConfigEvent, MonitorConfigEvent> awaitKafkaConfigEvents(
+            KafkaConsumer<String, String> consumer,
+            List<ExpectedConfigEvent> expected,
+            String... forbiddenSecrets) throws Exception {
+        Set<UUID> watchedIds = Set.copyOf(expected.stream().map(ExpectedConfigEvent::monitorRequestId).toList());
+        Map<ExpectedConfigEvent, MonitorConfigEvent> matched = new HashMap<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        while (System.nanoTime() < deadline && matched.size() < expected.size()) {
+            ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(250));
+            for (ConsumerRecord<String, String> record : records) {
+                UUID keyId;
+                try {
+                    keyId = UUID.fromString(record.key());
+                } catch (IllegalArgumentException ignored) {
+                    continue;
+                }
+                if (!watchedIds.contains(keyId)) {
+                    continue;
+                }
+                for (String secret : forbiddenSecrets) {
+                    assertThat(record.value()).doesNotContain(secret);
+                }
+                MonitorConfigEvent event = objectMapper.readValue(record.value(), MonitorConfigEvent.class);
+                ExpectedConfigEvent candidate = new ExpectedConfigEvent(keyId, event.version(), event.eventType());
+                if (expected.contains(candidate)) {
+                    matched.put(candidate, event);
+                }
+            }
+        }
+        assertThat(matched.keySet()).containsAll(expected);
+        return matched;
+    }
+
+    private int countRowsByEndpointIds(String tableName, String idColumn, List<UUID> endpointIds) {
+        UUID[] uuidArray = endpointIds.toArray(UUID[]::new);
+        Integer count = jdbcTemplate.query(
+                "SELECT count(*) FROM " + tableName + " WHERE " + idColumn + " = ANY(?)",
+                ps -> ps.setArray(1, ps.getConnection().createArrayOf("uuid", uuidArray)),
+                rs -> rs.next() ? rs.getInt(1) : 0
+        );
+        return count != null ? count : 0;
+    }
+
+    private static JsonNode findEndpointNodeById(JsonNode endpointsArray, UUID id) {
+        for (JsonNode node : endpointsArray) {
+            if (id.toString().equals(node.path("id").asString())) {
+                return node;
+            }
+        }
+        throw new AssertionError("Endpoint node not found for id=" + id + " in " + endpointsArray);
+    }
+
+    private static JsonNode findEndpointNodeByPath(JsonNode endpointsArray, String path) {
+        for (JsonNode node : endpointsArray) {
+            if (path.equals(node.path("path").asString())) {
+                return node;
+            }
+        }
+        throw new AssertionError("Endpoint node not found for path=" + path + " in " + endpointsArray);
     }
 
     private HttpResponse<String> send(String method, String path, Object body, String bearerToken) throws Exception {

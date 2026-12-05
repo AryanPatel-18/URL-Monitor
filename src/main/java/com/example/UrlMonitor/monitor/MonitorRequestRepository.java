@@ -4,6 +4,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -13,6 +14,8 @@ public interface MonitorRequestRepository extends JpaRepository<MonitorRequest, 
     long countByMonitorId(UUID monitorId);
 
     List<MonitorRequest> findAllByMonitorIdOrderByCreatedAtAsc(UUID monitorId);
+
+    List<MonitorRequest> findAllByMonitorIdInOrderByCreatedAtAsc(Collection<UUID> monitorIds);
 
     Optional<MonitorRequest> findByIdAndMonitorId(UUID id, UUID monitorId);
 
@@ -46,7 +49,9 @@ public interface MonitorRequestRepository extends JpaRepository<MonitorRequest, 
                 mr.version,
                 m.active,
                 mr.active,
-                m.updatedAt
+                m.updatedAt,
+                m.defaultRequestConfig,
+                mr.inheritsMonitorDefaults
             )
             from MonitorRequest mr
             join Monitor m on mr.monitorId = m.id

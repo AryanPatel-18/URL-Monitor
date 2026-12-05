@@ -8,6 +8,8 @@ import jakarta.persistence.Id;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.time.Instant;
 import java.util.UUID;
@@ -36,6 +38,22 @@ public class Monitor {
 
     @Column(name = "is_active", nullable = false)
     private boolean active = true;
+
+    @Column(name = "default_interval_seconds")
+    private Integer defaultIntervalSeconds;
+
+    @Column(name = "default_timeout_ms")
+    private Integer defaultTimeoutMs;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "default_request_config", columnDefinition = "jsonb")
+    private RequestConfig defaultRequestConfig;
+
+    @Column(name = "sync_schedule_anchor", nullable = false)
+    private boolean syncScheduleAnchor = false;
+
+    @Column(name = "shared_anchor_at")
+    private Instant sharedAnchorAt;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
@@ -107,6 +125,46 @@ public class Monitor {
 
     public void setActive(boolean active) {
         this.active = active;
+    }
+
+    public Integer getDefaultIntervalSeconds() {
+        return defaultIntervalSeconds;
+    }
+
+    public void setDefaultIntervalSeconds(Integer defaultIntervalSeconds) {
+        this.defaultIntervalSeconds = defaultIntervalSeconds;
+    }
+
+    public Integer getDefaultTimeoutMs() {
+        return defaultTimeoutMs;
+    }
+
+    public void setDefaultTimeoutMs(Integer defaultTimeoutMs) {
+        this.defaultTimeoutMs = defaultTimeoutMs;
+    }
+
+    public RequestConfig getDefaultRequestConfig() {
+        return defaultRequestConfig;
+    }
+
+    public void setDefaultRequestConfig(RequestConfig defaultRequestConfig) {
+        this.defaultRequestConfig = defaultRequestConfig;
+    }
+
+    public boolean isSyncScheduleAnchor() {
+        return syncScheduleAnchor;
+    }
+
+    public void setSyncScheduleAnchor(boolean syncScheduleAnchor) {
+        this.syncScheduleAnchor = syncScheduleAnchor;
+    }
+
+    public Instant getSharedAnchorAt() {
+        return sharedAnchorAt;
+    }
+
+    public void setSharedAnchorAt(Instant sharedAnchorAt) {
+        this.sharedAnchorAt = sharedAnchorAt;
     }
 
     public Instant getCreatedAt() {

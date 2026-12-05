@@ -144,7 +144,9 @@ class ResultIncidentPipelineIntegrationTests {
                     continue;
                 }
                 String key = line.substring(0, eqIdx).trim();
-                if ("SERVER_PORT".equals(key) || "SPRING_PROFILES_ACTIVE".equals(key)) {
+                if ("SERVER_PORT".equals(key)
+                        || "SPRING_PROFILES_ACTIVE".equals(key)
+                        || key.startsWith("MAIL_")) {
                     continue;
                 }
                 String value = stripQuotes(line.substring(eqIdx + 1).trim());
@@ -153,6 +155,13 @@ class ResultIncidentPipelineIntegrationTests {
                 }
             }
         }
+        // Keep automated integration tests on LoggingEmailVerificationSender so real SMTP never mails synthetic test addresses
+        registry.add("spring.mail.host", () -> "");
+        registry.add("spring.mail.username", () -> "");
+        registry.add("spring.mail.password", () -> "");
+        registry.add("MAIL_USERNAME", () -> "");
+        registry.add("MAIL_PASSWORD", () -> "");
+        registry.add("management.health.mail.enabled", () -> "false");
         registry.add("monitor.outbox.poll-interval-ms", () -> "200");
     }
 

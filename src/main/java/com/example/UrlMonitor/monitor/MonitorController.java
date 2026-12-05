@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -28,9 +29,14 @@ import java.util.UUID;
 public class MonitorController {
 
     private final MonitorService monitorService;
+    private final MonitorTestAllService monitorTestAllService;
 
-    public MonitorController(MonitorService monitorService) {
+    public MonitorController(
+            MonitorService monitorService,
+            MonitorTestAllService monitorTestAllService) {
         this.monitorService = Objects.requireNonNull(monitorService, "monitorService must not be null");
+        this.monitorTestAllService = Objects.requireNonNull(
+                monitorTestAllService, "monitorTestAllService must not be null");
     }
 
     @PostMapping
@@ -72,6 +78,15 @@ public class MonitorController {
         UUID userId = extractUserId(authentication);
         monitorService.deleteMonitor(userId, monitorId);
         return ResponseEntity.noContent().build();
+    }
+
+    @PostMapping("/{monitorId}/test-all")
+    public ResponseEntity<MonitorTestAllResponse> testAllEndpoints(
+            @PathVariable UUID monitorId,
+            @RequestParam(defaultValue = "false") boolean includeInactive,
+            Authentication authentication) {
+        UUID userId = extractUserId(authentication);
+        return ResponseEntity.ok(monitorTestAllService.testAll(userId, monitorId, includeInactive));
     }
 
     static UUID extractUserId(Authentication authentication) {
