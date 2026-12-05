@@ -58,8 +58,18 @@ public class AuthService {
         if (request.password().getBytes(StandardCharsets.UTF_8).length > BCRYPT_MAX_BYTES) {
             throw new AuthException(HttpStatus.BAD_REQUEST, "Password must not exceed 72 bytes");
         }
-        if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
-            throw AuthException.emailAlreadyExists();
+        Optional<User> existingOpt = userRepository.findByEmailIgnoreCase(normalizedEmail);
+        if (existingOpt.isPresent()) {
+            User existingUser = existingOpt.get();
+            if (existingUser.isEmailVerified()) {
+                throw AuthException.emailAlreadyExists();
+            }
+            issueAndSendVerificationToken(existingUser);
+            return new RegisterResponse(
+                    existingUser.getId(),
+                    existingUser.getEmail(),
+                    false,
+                    "Registration successful. Please verify your email.");
         }
 
         String passwordHash = passwordEncoder.encode(request.password());

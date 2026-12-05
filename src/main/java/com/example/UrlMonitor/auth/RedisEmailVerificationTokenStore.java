@@ -21,6 +21,7 @@ import java.util.UUID;
 public class RedisEmailVerificationTokenStore implements EmailVerificationTokenStore {
 
     public static final String KEY_PREFIX = "auth:email-verification:";
+    public static final String USER_KEY_PREFIX = "auth:email-verification:user:";
     private static final int TOKEN_BYTE_LENGTH = 32;
 
     private final StringRedisTemplate redisTemplate;
@@ -36,11 +37,18 @@ public class RedisEmailVerificationTokenStore implements EmailVerificationTokenS
         if (ttl == null || ttl.isNegative() || ttl.isZero()) {
             throw new IllegalArgumentException("Email verification TTL must be positive");
         }
+        String userKey = USER_KEY_PREFIX + userId;
+        String previousToken = redisTemplate.opsForValue().get(userKey);
+        if (previousToken != null && !previousToken.isBlank()) {
+            redisTemplate.delete(KEY_PREFIX + previousToken.trim());
+        }
+
         byte[] randomBytes = new byte[TOKEN_BYTE_LENGTH];
         secureRandom.nextBytes(randomBytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
         String key = KEY_PREFIX + token;
         redisTemplate.opsForValue().set(key, userId.toString(), ttl);
+        redisTemplate.opsForValue().set(userKey, token, ttl);
         return token;
     }
 

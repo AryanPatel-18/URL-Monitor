@@ -127,8 +127,10 @@ class AuthTests {
         }
 
         @Test
-        void registerRejectsDuplicateEmailWithConflict() {
-            when(userRepository.existsByEmailIgnoreCase("user@example.com")).thenReturn(true);
+        void registerRejectsDuplicateVerifiedEmailWithConflict() {
+            User existing = new User("user@example.com", passwordEncoder.encode("StrongPass123!"), true);
+            existing.setId(UUID.randomUUID());
+            when(userRepository.findByEmailIgnoreCase("user@example.com")).thenReturn(Optional.of(existing));
 
             assertThatThrownBy(() -> authService.register(
                     new RegisterRequest("USER@example.com", "StrongPass123!")))
@@ -140,8 +142,30 @@ class AuthTests {
         }
 
         @Test
+        void registerResendsVerificationLinkWhenExistingEmailIsUnverified() {
+            UUID userId = UUID.randomUUID();
+            User existing = new User("user@example.com", passwordEncoder.encode("StrongPass123!"), false);
+            existing.setId(userId);
+            String oldToken = tokenStore.createToken(userId, Duration.ofSeconds(3600));
+            when(userRepository.findByEmailIgnoreCase("user@example.com")).thenReturn(Optional.of(existing));
+
+            RegisterResponse response = authService.register(
+                    new RegisterRequest("USER@example.com", "AnotherPass123!"));
+
+            assertThat(response.userId()).isEqualTo(userId);
+            assertThat(response.email()).isEqualTo("user@example.com");
+            assertThat(response.emailVerified()).isFalse();
+            assertThat(response.message()).isEqualTo("Registration successful. Please verify your email.");
+            verify(userRepository, never()).saveAndFlush(any());
+            assertThat(verificationSender.lastUserId).isEqualTo(userId);
+            assertThat(verificationSender.lastToken).isNotBlank().isNotEqualTo(oldToken);
+            assertThat(tokenStore.consumeToken(oldToken)).isEmpty();
+            assertThat(tokenStore.consumeToken(verificationSender.lastToken)).contains(userId);
+        }
+
+        @Test
         void registerTranslatesUniqueConstraintViolationToConflict() {
-            when(userRepository.existsByEmailIgnoreCase("user@example.com")).thenReturn(false);
+            when(userRepository.findByEmailIgnoreCase("user@example.com")).thenReturn(Optional.empty());
             when(userRepository.saveAndFlush(any(User.class)))
                     .thenThrow(new DataIntegrityViolationException("duplicate email"));
 
@@ -324,6 +348,7 @@ class AuthTests {
             Duration ttl = Duration.ofSeconds(3600);
 
             String token1 = store.createToken(userId, ttl);
+            when(valueOperations.get(RedisEmailVerificationTokenStore.USER_KEY_PREFIX + userId)).thenReturn(token1);
             String token2 = store.createToken(userId, ttl);
 
             assertThat(token1).isNotBlank().hasSizeGreaterThanOrEqualTo(43);
@@ -331,6 +356,11 @@ class AuthTests {
             verify(valueOperations).set(
                     eq(RedisEmailVerificationTokenStore.KEY_PREFIX + token1),
                     eq(userId.toString()),
+                    eq(ttl));
+            verify(redisTemplate).delete(RedisEmailVerificationTokenStore.KEY_PREFIX + token1);
+            verify(valueOperations).set(
+                    eq(RedisEmailVerificationTokenStore.USER_KEY_PREFIX + userId),
+                    eq(token2),
                     eq(ttl));
         }
 
@@ -641,6 +671,7 @@ class AuthTests {
         @Override
         public String createToken(UUID userId, Duration ttl) {
             this.lastTtl = ttl;
+            tokens.entrySet().removeIf(entry -> entry.getValue().equals(userId));
             String token = UUID.randomUUID().toString();
             tokens.put(token, userId);
             return token;
