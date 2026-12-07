@@ -26,7 +26,13 @@ public final class KafkaTopics {
     /** Incident open/recovery notification jobs from result processor to notification workers (key: incident_id). */
     public static final String NOTIFICATIONS = "notifications";
 
-    /** K-1 / K-5 / K-6 confirmed initial partition counts. */
+    /** Delayed retry jobs for transient delivery failures in notification workers (key: incident_id). */
+    public static final String NOTIFICATIONS_RETRY = "notifications.retry";
+
+    /** Dead-letter queue for exhausted retries or poison records from notification workers (key: incident_id). */
+    public static final String NOTIFICATIONS_DLQ = "notifications.dlq";
+
+    /** K-1 / K-5 / K-6 / N-4 confirmed initial partition counts. */
     public static final int MONITOR_CONFIG_EVENTS_PARTITIONS = 3;
     public static final int CHECKS_DUE_PARTITIONS = 6;
     public static final int CHECKS_DUE_RETRY_PARTITIONS = 3;
@@ -34,6 +40,8 @@ public final class KafkaTopics {
     public static final int CHECKS_RESULTS_PARTITIONS = 6;
     public static final int CHECKS_RESULTS_DLQ_PARTITIONS = 3;
     public static final int NOTIFICATIONS_PARTITIONS = 3;
+    public static final int NOTIFICATIONS_RETRY_PARTITIONS = 3;
+    public static final int NOTIFICATIONS_DLQ_PARTITIONS = 3;
 
     /** K-7 confirmed partition-key field names. */
     public static final String KEY_MONITOR_REQUEST_ID = "monitor_request_id";

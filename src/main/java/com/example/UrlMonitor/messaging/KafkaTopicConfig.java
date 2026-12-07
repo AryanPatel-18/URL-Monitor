@@ -80,4 +80,20 @@ public class KafkaTopicConfig {
                 .replicas(replicationFactor)
                 .build();
     }
+
+    @Bean
+    public NewTopic notificationsRetryTopic() {
+        return TopicBuilder.name(KafkaTopics.NOTIFICATIONS_RETRY)
+                .partitions(KafkaTopics.NOTIFICATIONS_RETRY_PARTITIONS)
+                .replicas(replicationFactor)
+                .build();
+    }
+
+    @Bean
+    public NewTopic notificationsDlqTopic() {
+        return TopicBuilder.name(KafkaTopics.NOTIFICATIONS_DLQ)
+                .partitions(KafkaTopics.NOTIFICATIONS_DLQ_PARTITIONS)
+                .replicas(replicationFactor)
+                .build();
+    }
 }

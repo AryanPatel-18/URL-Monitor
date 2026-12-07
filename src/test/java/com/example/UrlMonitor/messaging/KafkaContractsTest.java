@@ -22,6 +22,8 @@ class KafkaContractsTest {
         NewTopic checksResults = config.checksResultsTopic();
         NewTopic checksResultsDlq = config.checksResultsDlqTopic();
         NewTopic notifications = config.notificationsTopic();
+        NewTopic notificationsRetry = config.notificationsRetryTopic();
+        NewTopic notificationsDlq = config.notificationsDlqTopic();
 
         assertThat(configEvents.name()).isEqualTo(KafkaTopics.MONITOR_CONFIG_EVENTS);
         assertThat(configEvents.numPartitions()).isEqualTo(3);
@@ -48,6 +50,16 @@ class KafkaContractsTest {
 
         assertThat(notifications.name()).isEqualTo(KafkaTopics.NOTIFICATIONS);
         assertThat(notifications.numPartitions()).isEqualTo(3);
+
+        assertThat(notificationsRetry.name()).isEqualTo(KafkaTopics.NOTIFICATIONS_RETRY);
+        assertThat(notificationsRetry.name()).isEqualTo("notifications.retry");
+        assertThat(notificationsRetry.numPartitions()).isEqualTo(3);
+        assertThat(notificationsRetry.replicationFactor()).isEqualTo((short) 1);
+
+        assertThat(notificationsDlq.name()).isEqualTo(KafkaTopics.NOTIFICATIONS_DLQ);
+        assertThat(notificationsDlq.name()).isEqualTo("notifications.dlq");
+        assertThat(notificationsDlq.numPartitions()).isEqualTo(3);
+        assertThat(notificationsDlq.replicationFactor()).isEqualTo((short) 1);
     }
 
     @Test

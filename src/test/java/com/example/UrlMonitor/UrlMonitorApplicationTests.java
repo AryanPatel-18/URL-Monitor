@@ -27,7 +27,7 @@ class UrlMonitorApplicationTests {
 	void contextLoads() {
 		assertThat(processRoleProperties.getActive()).isEqualTo(ProcessRoleProperties.Role.ALL);
 		Map<String, NewTopic> topics = applicationContext.getBeansOfType(NewTopic.class);
-		assertThat(topics).hasSize(7);
+		assertThat(topics).hasSize(9);
 		assertThat(topics.values())
 				.extracting(NewTopic::name)
 				.containsExactlyInAnyOrder(
@@ -37,7 +37,9 @@ class UrlMonitorApplicationTests {
 						KafkaTopics.CHECKS_DUE_DLQ,
 						KafkaTopics.CHECKS_RESULTS,
 						KafkaTopics.CHECKS_RESULTS_DLQ,
-						KafkaTopics.NOTIFICATIONS
+						KafkaTopics.NOTIFICATIONS,
+						KafkaTopics.NOTIFICATIONS_RETRY,
+						KafkaTopics.NOTIFICATIONS_DLQ
 				);
 	}
 }
