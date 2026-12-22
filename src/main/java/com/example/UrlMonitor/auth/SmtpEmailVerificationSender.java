@@ -1,7 +1,9 @@
 package com.example.UrlMonitor.auth;
 
+import com.example.UrlMonitor.common.ErrorMessageSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Profile;
@@ -14,6 +16,8 @@ import org.springframework.stereotype.Component;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -33,12 +37,24 @@ public class SmtpEmailVerificationSender implements EmailVerificationSender {
     private final JavaMailSender mailSender;
     private final String baseUrl;
     private final String fromAddress;
+    private final List<String> baseSecretsToRedact;
+    private final List<String> baseEmailsToRedact;
 
+    SmtpEmailVerificationSender(
+            JavaMailSender mailSender,
+            String baseUrl,
+            String fromAddress,
+            String mailUsername) {
+        this(mailSender, baseUrl, fromAddress, mailUsername, "");
+    }
+
+    @Autowired
     public SmtpEmailVerificationSender(
             JavaMailSender mailSender,
             @Value("${monitor.app.base-url:http://localhost:8080}") String baseUrl,
             @Value("${monitor.auth.email-verification.from:}") String fromAddress,
-            @Value("${spring.mail.username:}") String mailUsername) {
+            @Value("${spring.mail.username:}") String mailUsername,
+            @Value("${spring.mail.password:}") String mailPassword) {
         this.mailSender = Objects.requireNonNull(mailSender, "mailSender must not be null");
         String trimmedBaseUrl = baseUrl == null ? "http://localhost:8080" : baseUrl.trim();
         this.baseUrl = trimmedBaseUrl.endsWith("/")
@@ -51,6 +67,15 @@ public class SmtpEmailVerificationSender implements EmailVerificationSender {
             throw new IllegalStateException("Email verification sender requires a non-blank from address");
         }
         this.fromAddress = resolvedFrom;
+        this.baseSecretsToRedact = (mailPassword != null && !mailPassword.isBlank())
+                ? List.of(mailPassword)
+                : List.of();
+        List<String> baseEmails = new ArrayList<>(2);
+        baseEmails.add(resolvedFrom);
+        if (mailUsername != null && !mailUsername.isBlank()) {
+            baseEmails.add(mailUsername.trim());
+        }
+        this.baseEmailsToRedact = List.copyOf(baseEmails);
     }
 
     @Override
@@ -68,7 +93,24 @@ public class SmtpEmailVerificationSender implements EmailVerificationSender {
             mailSender.send(message);
             log.info("Verification email sent via SMTP for userId={} expiresAt={}", userId, expiresAt);
         } catch (MailException ex) {
-            log.error("Failed to send verification email via SMTP for userId={}: {}", userId, ex.getMessage());
+            List<String> secrets = new ArrayList<>(baseSecretsToRedact.size() + 2);
+            secrets.addAll(baseSecretsToRedact);
+            if (verificationToken != null && !verificationToken.isBlank()) {
+                secrets.add(verificationToken);
+            }
+            if (!verificationUrl.isBlank()) {
+                secrets.add(verificationUrl);
+            }
+            List<String> emails = new ArrayList<>(baseEmailsToRedact.size() + 1);
+            emails.addAll(baseEmailsToRedact);
+            if (email != null && !email.isBlank()) {
+                emails.add(email);
+            }
+            String sanitizedError = ErrorMessageSanitizer.sanitizeWithEmailRedaction(
+                    ex.getMessage(),
+                    secrets,
+                    emails);
+            log.error("Failed to send verification email via SMTP for userId={}: {}", userId, sanitizedError);
             throw new AuthException(HttpStatus.BAD_GATEWAY, "Failed to send verification email");
         }
     }

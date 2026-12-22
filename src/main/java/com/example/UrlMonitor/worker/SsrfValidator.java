@@ -1,5 +1,7 @@
 package com.example.UrlMonitor.worker;
 
+import com.example.UrlMonitor.common.LoadtestTargetAllowlist;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
@@ -51,19 +53,41 @@ public class SsrfValidator {
 
     private final Set<Integer> allowedPorts;
     private final DnsResolver dnsResolver;
+    private final LoadtestTargetAllowlist loadtestTargetAllowlist;
 
-    @Autowired
     public SsrfValidator(WorkerProperties properties) {
         this(Objects.requireNonNull(properties, "properties must not be null").getAllowedPorts(),
-                InetAddress::getAllByName);
+                InetAddress::getAllByName,
+                LoadtestTargetAllowlist.denyAll());
+    }
+
+    @Autowired
+    public SsrfValidator(
+            WorkerProperties properties,
+            ObjectProvider<LoadtestTargetAllowlist> allowlistProvider) {
+        this(Objects.requireNonNull(properties, "properties must not be null").getAllowedPorts(),
+                InetAddress::getAllByName,
+                allowlistProvider != null
+                        ? allowlistProvider.getIfAvailable(LoadtestTargetAllowlist::denyAll)
+                        : LoadtestTargetAllowlist.denyAll());
     }
 
     public SsrfValidator(Set<Integer> allowedPorts, DnsResolver dnsResolver) {
+        this(allowedPorts, dnsResolver, LoadtestTargetAllowlist.denyAll());
+    }
+
+    public SsrfValidator(
+            Set<Integer> allowedPorts,
+            DnsResolver dnsResolver,
+            LoadtestTargetAllowlist loadtestTargetAllowlist) {
         if (allowedPorts == null || allowedPorts.isEmpty()) {
             throw new IllegalArgumentException("allowedPorts must not be empty");
         }
         this.allowedPorts = Set.copyOf(allowedPorts);
         this.dnsResolver = Objects.requireNonNull(dnsResolver, "dnsResolver must not be null");
+        this.loadtestTargetAllowlist = loadtestTargetAllowlist != null
+                ? loadtestTargetAllowlist
+                : LoadtestTargetAllowlist.denyAll();
     }
 
     /**
@@ -184,14 +208,18 @@ public class SsrfValidator {
         }
 
         String cleanHost = stripIpv6BracketsAndTrailingDot(rawHost).toLowerCase(Locale.ROOT);
-        if (cleanHost.isEmpty() || isBlockedHostname(cleanHost)) {
-            throw new SsrfBlockedException("Target host is blocked by SSRF policy: " + cleanHost);
-        }
-
         int effectivePort = uri.getPort() != -1
                 ? uri.getPort()
                 : ("https".equalsIgnoreCase(scheme) ? 443 : 80);
-        if (!allowedPorts.contains(effectivePort)) {
+
+        boolean allowlistCandidate = !cleanHost.isEmpty()
+                && loadtestTargetAllowlist.isAllowed(cleanHost, effectivePort, null);
+
+        if (cleanHost.isEmpty() || (!allowlistCandidate && isBlockedHostname(cleanHost))) {
+            throw new SsrfBlockedException("Target host is blocked by SSRF policy: " + cleanHost);
+        }
+
+        if (!allowlistCandidate && !allowedPorts.contains(effectivePort)) {
             throw new SsrfBlockedException("Target port " + effectivePort + " is not in allowedPorts");
         }
 
@@ -207,7 +235,9 @@ public class SsrfValidator {
         }
 
         for (InetAddress address : resolved) {
-            if (address == null || isBlockedAddress(address)) {
+            if (address == null
+                    || (isBlockedAddress(address)
+                    && !loadtestTargetAllowlist.isAllowed(cleanHost, effectivePort, address))) {
                 throw new SsrfBlockedException("Resolved IP address is blocked by SSRF policy");
             }
         }

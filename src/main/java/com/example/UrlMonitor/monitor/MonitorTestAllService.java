@@ -5,6 +5,10 @@ import com.example.UrlMonitor.messaging.CheckDueEvent;
 import com.example.UrlMonitor.messaging.CheckResultEvent;
 import com.example.UrlMonitor.worker.ConfigDecryptionException;
 import com.example.UrlMonitor.worker.HttpCheckExecutor;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Profile;
@@ -16,6 +20,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -34,12 +39,18 @@ import java.util.concurrent.TimeoutException;
 @Profile("!test")
 public class MonitorTestAllService {
 
+    private static final String OUTCOME_SUCCESS = "success";
+    private static final String OUTCOME_PARTIAL_FAILURE = "partial_failure";
+    private static final String OUTCOME_EMPTY = "empty";
+
     private final MonitorRepository monitorRepository;
     private final MonitorRequestRepository monitorRequestRepository;
     private final TransactionTemplate readOnlyTransactionTemplate;
     private final HttpCheckExecutor testAllExecutor;
     private final MonitorProperties monitorProperties;
     private final Clock clock;
+    private final Timer durationTimer;
+    private final Map<String, Counter> executionCounters;
 
     @Autowired
     public MonitorTestAllService(
@@ -47,14 +58,16 @@ public class MonitorTestAllService {
             MonitorRequestRepository monitorRequestRepository,
             PlatformTransactionManager transactionManager,
             @Qualifier("testAllHttpCheckExecutor") HttpCheckExecutor testAllExecutor,
-            MonitorProperties monitorProperties) {
+            MonitorProperties monitorProperties,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
         this(
                 monitorRepository,
                 monitorRequestRepository,
                 createReadOnlyTransactionTemplate(transactionManager),
                 testAllExecutor,
                 monitorProperties,
-                Clock.systemUTC()
+                Clock.systemUTC(),
+                meterRegistryProvider != null ? meterRegistryProvider.getIfAvailable() : null
         );
     }
 
@@ -65,6 +78,25 @@ public class MonitorTestAllService {
             HttpCheckExecutor testAllExecutor,
             MonitorProperties monitorProperties,
             Clock clock) {
+        this(
+                monitorRepository,
+                monitorRequestRepository,
+                readOnlyTransactionTemplate,
+                testAllExecutor,
+                monitorProperties,
+                clock,
+                null
+        );
+    }
+
+    MonitorTestAllService(
+            MonitorRepository monitorRepository,
+            MonitorRequestRepository monitorRequestRepository,
+            TransactionTemplate readOnlyTransactionTemplate,
+            HttpCheckExecutor testAllExecutor,
+            MonitorProperties monitorProperties,
+            Clock clock,
+            MeterRegistry meterRegistry) {
         this.monitorRepository = Objects.requireNonNull(monitorRepository, "monitorRepository must not be null");
         this.monitorRequestRepository = Objects.requireNonNull(
                 monitorRequestRepository, "monitorRequestRepository must not be null");
@@ -75,18 +107,41 @@ public class MonitorTestAllService {
         this.testAllExecutor = Objects.requireNonNull(testAllExecutor, "testAllExecutor must not be null");
         this.monitorProperties = Objects.requireNonNull(monitorProperties, "monitorProperties must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        if (meterRegistry != null) {
+            this.durationTimer = Timer.builder("monitor.urls.testall.duration")
+                    .description("Duration of on-demand monitor test-all dry-run executions")
+                    .publishPercentileHistogram()
+                    .register(meterRegistry);
+            this.executionCounters = Map.of(
+                    OUTCOME_SUCCESS, executionCounter(meterRegistry, OUTCOME_SUCCESS),
+                    OUTCOME_PARTIAL_FAILURE, executionCounter(meterRegistry, OUTCOME_PARTIAL_FAILURE),
+                    OUTCOME_EMPTY, executionCounter(meterRegistry, OUTCOME_EMPTY)
+            );
+        } else {
+            this.durationTimer = null;
+            this.executionCounters = Map.of();
+        }
+    }
+
+    private static Counter executionCounter(MeterRegistry registry, String outcome) {
+        return Counter.builder("monitor.urls.testall.executions")
+                .description("Total on-demand monitor test-all dry-run executions by outcome")
+                .tag("outcome", outcome)
+                .register(registry);
     }
 
     public MonitorTestAllResponse testAll(UUID userId, UUID monitorId, boolean includeInactive) {
         Objects.requireNonNull(userId, "userId must not be null");
         Objects.requireNonNull(monitorId, "monitorId must not be null");
 
+        long executionStartNanos = System.nanoTime();
         TestAllSnapshot snapshot = readOnlyTransactionTemplate != null
                 ? readOnlyTransactionTemplate.execute(status -> loadSnapshot(userId, monitorId, includeInactive))
                 : loadSnapshot(userId, monitorId, includeInactive);
 
         Instant testedAt = clock.instant();
         if (snapshot == null || snapshot.endpoints().isEmpty()) {
+            recordMetrics(OUTCOME_EMPTY, System.nanoTime() - executionStartNanos);
             return new MonitorTestAllResponse(monitorId, testedAt, 0, 0, 0, List.of());
         }
 
@@ -171,7 +226,20 @@ public class MonitorTestAllService {
                 .count();
         int failedCount = totalEndpoints - passedCount;
 
+        String outcome = failedCount == 0 ? OUTCOME_SUCCESS : OUTCOME_PARTIAL_FAILURE;
+        recordMetrics(outcome, System.nanoTime() - executionStartNanos);
+
         return new MonitorTestAllResponse(monitorId, testedAt, totalEndpoints, passedCount, failedCount, results);
+    }
+
+    private void recordMetrics(String outcome, long elapsedNanos) {
+        if (durationTimer != null) {
+            durationTimer.record(Math.max(0L, elapsedNanos), TimeUnit.NANOSECONDS);
+        }
+        Counter counter = executionCounters.get(outcome);
+        if (counter != null) {
+            counter.increment();
+        }
     }
 
     private TestAllSnapshot loadSnapshot(UUID userId, UUID monitorId, boolean includeInactive) {

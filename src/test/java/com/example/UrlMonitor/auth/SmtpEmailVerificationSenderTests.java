@@ -1,7 +1,12 @@
 package com.example.UrlMonitor.auth;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.mail.MailSendException;
 import org.springframework.mail.SimpleMailMessage;
@@ -11,6 +16,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -68,5 +74,58 @@ class SmtpEmailVerificationSenderTests {
                         Instant.now()));
 
         assertEquals(HttpStatus.BAD_GATEWAY, ex.getStatus());
+    }
+
+    @Test
+    void sanitizesRecipientEmailAndBearerSecretsOnFailureLog() {
+        JavaMailSender mailSender = mock(JavaMailSender.class);
+        doThrow(new MailSendException(
+                "550 Rejected <User@Example.COM> from noreply@gmail.com via smtp-auth-user pass=smtp-app-password "
+                        + "with token verify-tok-123 and link http://localhost:8080/api/v1/auth/verify-email?token=verify-tok-123 "
+                        + "and secondary@other.org with Authorization: Bearer secret-jwt-token\nline2"))
+                .when(mailSender).send(any(SimpleMailMessage.class));
+
+        SmtpEmailVerificationSender sender = new SmtpEmailVerificationSender(
+                mailSender,
+                "http://localhost:8080",
+                "noreply@gmail.com",
+                "smtp-auth-user",
+                "smtp-app-password");
+
+        Logger logger = (Logger) LoggerFactory.getLogger(SmtpEmailVerificationSender.class);
+        ListAppender<ILoggingEvent> listAppender = new ListAppender<>();
+        listAppender.start();
+        logger.addAppender(listAppender);
+
+        UUID userId = UUID.randomUUID();
+        try {
+            AuthException ex = assertThrows(AuthException.class, () ->
+                    sender.sendVerificationEmail(
+                            userId,
+                            "user@example.com",
+                            "verify-tok-123",
+                            Instant.now()));
+
+            assertEquals(HttpStatus.BAD_GATEWAY, ex.getStatus());
+            assertEquals(1, listAppender.list.size());
+
+            ILoggingEvent event = listAppender.list.getFirst();
+            assertEquals(Level.ERROR, event.getLevel());
+            String formatted = event.getFormattedMessage();
+            assertTrue(formatted.contains(userId.toString()));
+            assertTrue(formatted.contains("[REDACTED]"));
+            assertFalse(formatted.toLowerCase().contains("user@example.com"));
+            assertFalse(formatted.toLowerCase().contains("secondary@other.org"));
+            assertFalse(formatted.toLowerCase().contains("noreply@gmail.com"));
+            assertFalse(formatted.toLowerCase().contains("smtp-auth-user"));
+            assertFalse(formatted.contains("smtp-app-password"));
+            assertFalse(formatted.contains("verify-tok-123"));
+            assertFalse(formatted.contains("secret-jwt-token"));
+            assertFalse(formatted.contains("\n"));
+            assertFalse(formatted.contains("\r"));
+        } finally {
+            logger.detachAppender(listAppender);
+            listAppender.stop();
+        }
     }
 }

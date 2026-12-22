@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <springProperty scope="context" name="structuredLogFormat" source="logging.structured.format.console" defaultValue="ecs"/>
+
+    <springProfile name="docker|prod|production">
+        <property name="CONSOLE_LOG_STRUCTURED_FORMAT" value="${structuredLogFormat}"/>
+        <include resource="org/springframework/boot/logging/logback/structured-console-appender.xml"/>
+    </springProfile>
+
+    <springProfile name="!docker &amp; !prod &amp; !production">
+        <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+    </springProfile>
+
+    <logger name="com.example.UrlMonitor" level="${APP_LOG_LEVEL:-INFO}"/>
+    <logger name="org.springframework" level="WARN"/>
+    <logger name="org.hibernate" level="WARN"/>
+    <logger name="org.apache.kafka" level="WARN"/>
+
+    <root level="${ROOT_LOG_LEVEL:-INFO}">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

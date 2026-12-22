@@ -18,6 +18,8 @@ public class NotificationMetrics {
     private final Counter deliveryFailuresCounter;
     private final Counter retriesCounter;
     private final Counter deadLetterCounter;
+    private final Counter skippedCounter;
+    private final Counter retentionDeletedCounter;
     private final Timer deliveryLatencyTimer;
 
     public NotificationMetrics(MeterRegistry meterRegistry) {
@@ -35,6 +37,14 @@ public class NotificationMetrics {
 
         this.deadLetterCounter = Counter.builder("monitor.urls.notification.dead.letter")
                 .description("Total notification events routed to dead-letter")
+                .register(meterRegistry);
+
+        this.skippedCounter = Counter.builder("monitor.urls.notification.skipped")
+                .description("Total notifications skipped due to unverified user email or deleted entity")
+                .register(meterRegistry);
+
+        this.retentionDeletedCounter = Counter.builder("monitor.urls.notification.retention.deleted")
+                .description("Total expired terminal notification_logs rows pruned by retention cleanup")
                 .register(meterRegistry);
 
         this.deliveryLatencyTimer = Timer.builder("monitor.urls.notification.delivery.latency")
@@ -57,6 +67,16 @@ public class NotificationMetrics {
 
     public void incrementDeadLetter() {
         deadLetterCounter.increment();
+    }
+
+    public void incrementSkipped() {
+        skippedCounter.increment();
+    }
+
+    public void incrementRetentionDeleted(long count) {
+        if (count > 0) {
+            retentionDeletedCounter.increment(count);
+        }
     }
 
     public void recordDeliveryLatency(Duration latency) {
