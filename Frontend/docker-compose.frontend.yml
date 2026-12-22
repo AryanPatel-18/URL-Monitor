@@ -1,0 +1,21 @@
+services:
+  frontend:
+    build:
+      context: ../Frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_MAX_REQUESTS_PER_MONITOR: ${VITE_MAX_REQUESTS_PER_MONITOR:-20}
+    container_name: monitor-urls-frontend
+    profiles: ["app"]
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    depends_on:
+      api:
+        condition: service_started
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
