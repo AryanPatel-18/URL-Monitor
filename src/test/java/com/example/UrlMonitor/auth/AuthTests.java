@@ -15,6 +15,7 @@ import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.access.AccessDeniedException;
@@ -22,6 +23,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.FilterChainProxy;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -33,6 +35,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -324,6 +327,39 @@ class AuthTests {
                     .extracting(ex -> ((AuthException) ex).getStatus())
                     .isEqualTo(HttpStatus.UNAUTHORIZED);
         }
+
+        @Test
+        void loginRejectsGoogleOnlyUserWithUnauthorizedUsingDummyBcryptCheck() {
+            PasswordEncoder spyEncoder = spy(new BCryptPasswordEncoder());
+            AuthService timingSafeService = new AuthService(
+                    userRepository,
+                    tokenStore,
+                    verificationSender,
+                    spyEncoder,
+                    jwtTokenProvider,
+                    authProperties);
+
+            User googleUser = User.createGoogleUser("google@example.com", "g-sub-123");
+            googleUser.setId(UUID.randomUUID());
+
+            assertThat(googleUser.getPasswordHash()).isNull();
+            assertThat(googleUser.getGoogleSub()).isEqualTo("g-sub-123");
+            assertThat(googleUser.getAuthProvider()).isEqualTo(User.PROVIDER_GOOGLE);
+            assertThat(googleUser.isEmailVerified()).isTrue();
+            assertThat(googleUser.toString()).doesNotContain("g-sub-123");
+
+            when(userRepository.findByEmailIgnoreCase("google@example.com")).thenReturn(Optional.of(googleUser));
+
+            assertThatThrownBy(() -> timingSafeService.login(
+                    new LoginRequest("google@example.com", "AnyPassword123!")))
+                    .isInstanceOf(AuthException.class)
+                    .satisfies(ex -> {
+                        AuthException authEx = (AuthException) ex;
+                        assertThat(authEx.getStatus()).isEqualTo(HttpStatus.UNAUTHORIZED);
+                        assertThat(authEx.getMessage()).isEqualTo("Invalid email or password");
+                    });
+            verify(spyEncoder).matches(eq("AnyPassword123!"), anyString());
+        }
     }
 
     @Nested
@@ -346,22 +382,28 @@ class AuthTests {
         void createTokenUsesCsprngAndStoresKeyWithConfiguredTtl() {
             UUID userId = UUID.randomUUID();
             Duration ttl = Duration.ofSeconds(3600);
+            String userKey = RedisEmailVerificationTokenStore.USER_KEY_PREFIX + userId;
+            String ttlMillis = String.valueOf(ttl.toMillis());
 
             String token1 = store.createToken(userId, ttl);
-            when(valueOperations.get(RedisEmailVerificationTokenStore.USER_KEY_PREFIX + userId)).thenReturn(token1);
             String token2 = store.createToken(userId, ttl);
 
             assertThat(token1).isNotBlank().hasSizeGreaterThanOrEqualTo(43);
             assertThat(token2).isNotEqualTo(token1);
-            verify(valueOperations).set(
-                    eq(RedisEmailVerificationTokenStore.KEY_PREFIX + token1),
+            verify(redisTemplate).execute(
+                    eq(RedisEmailVerificationTokenStore.SWAP_USER_TOKEN_SCRIPT),
+                    eq(List.of(userKey, RedisEmailVerificationTokenStore.KEY_PREFIX + token1)),
                     eq(userId.toString()),
-                    eq(ttl));
-            verify(redisTemplate).delete(RedisEmailVerificationTokenStore.KEY_PREFIX + token1);
-            verify(valueOperations).set(
-                    eq(RedisEmailVerificationTokenStore.USER_KEY_PREFIX + userId),
+                    eq(token1),
+                    eq(RedisEmailVerificationTokenStore.KEY_PREFIX),
+                    eq(ttlMillis));
+            verify(redisTemplate).execute(
+                    eq(RedisEmailVerificationTokenStore.SWAP_USER_TOKEN_SCRIPT),
+                    eq(List.of(userKey, RedisEmailVerificationTokenStore.KEY_PREFIX + token2)),
+                    eq(userId.toString()),
                     eq(token2),
-                    eq(ttl));
+                    eq(RedisEmailVerificationTokenStore.KEY_PREFIX),
+                    eq(ttlMillis));
         }
 
         @Test
@@ -385,6 +427,37 @@ class AuthTests {
             when(valueOperations.getAndDelete(RedisEmailVerificationTokenStore.KEY_PREFIX + "expired"))
                     .thenReturn(null);
             assertThat(store.consumeToken("expired")).isEmpty();
+        }
+
+        @Test
+        void revokeTokensForUserDeletesTokenAndUserKeysAndNoOpsWhenAbsent() {
+            UUID userId = UUID.randomUUID();
+            String userKey = RedisEmailVerificationTokenStore.USER_KEY_PREFIX + userId;
+            when(valueOperations.getAndDelete(userKey)).thenReturn("  pending-token  ");
+
+            store.revokeTokensForUser(userId);
+
+            verify(valueOperations).getAndDelete(userKey);
+            verify(redisTemplate).delete(RedisEmailVerificationTokenStore.KEY_PREFIX + "pending-token");
+
+            UUID missingUserId = UUID.randomUUID();
+            String missingUserKey = RedisEmailVerificationTokenStore.USER_KEY_PREFIX + missingUserId;
+            when(valueOperations.getAndDelete(missingUserKey)).thenReturn(null);
+
+            store.revokeTokensForUser(missingUserId);
+
+            verify(valueOperations).getAndDelete(missingUserKey);
+            verify(redisTemplate, never()).delete(eq(RedisEmailVerificationTokenStore.KEY_PREFIX));
+
+            UUID blankTokenUserId = UUID.randomUUID();
+            String blankTokenUserKey = RedisEmailVerificationTokenStore.USER_KEY_PREFIX + blankTokenUserId;
+            when(valueOperations.getAndDelete(blankTokenUserKey)).thenReturn("   ");
+
+            store.revokeTokensForUser(blankTokenUserId);
+
+            verify(valueOperations).getAndDelete(blankTokenUserKey);
+
+            store.revokeTokensForUser(null);
         }
     }
 
@@ -644,6 +717,114 @@ class AuthTests {
                     .andExpect(status().isOk());
             mockMvc.perform(get("/actuator/info")
                             .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                    .andExpect(status().isOk());
+        }
+
+        @Test
+        void actuatorPrometheusRemainsProtectedWhenManagementPortNotDistinct() throws Exception {
+            mockMvc.perform(get("/actuator/prometheus")
+                            .with(req -> {
+                                req.setLocalPort(8080);
+                                return req;
+                            }))
+                    .andExpect(status().isUnauthorized());
+
+            mockMvc.perform(get("/actuator/prometheus")
+                            .with(req -> {
+                                req.setLocalPort(9091);
+                                return req;
+                            }))
+                    .andExpect(status().isUnauthorized());
+
+            for (String mgmtPort : new String[]{null, "8080", "0", "-1"}) {
+                MockEnvironment env = new MockEnvironment().withProperty("server.port", "8080");
+                if (mgmtPort != null) {
+                    env.withProperty("management.server.port", mgmtPort);
+                }
+                RequestMatcher matcher = SecurityConfig.prometheusManagementPortMatcher(env);
+
+                MockHttpServletRequest port8080Request = new MockHttpServletRequest("GET", "/actuator/prometheus");
+                port8080Request.setLocalPort(8080);
+                MockHttpServletRequest port9091Request = new MockHttpServletRequest("GET", "/actuator/prometheus");
+                port9091Request.setLocalPort(9091);
+
+                assertThat(matcher.matches(port8080Request)).isFalse();
+                assertThat(matcher.matches(port9091Request)).isFalse();
+            }
+        }
+    }
+
+    @Nested
+    @WebMvcTest(controllers = {AuthController.class, TestProtectedEndpoint.class})
+    @Import({
+            SecurityConfig.class,
+            JwtTokenProvider.class,
+            JwtAuthenticationFilter.class,
+            AuthExceptionHandler.class
+    })
+    @TestPropertySource(properties = {
+            "monitor.auth.jwt.secret=test-only-super-secret-signing-key-at-least-32-bytes",
+            "monitor.auth.jwt.expiration-seconds=1800",
+            "monitor.auth.jwt.issuer=monitor-urls",
+            "server.port=8080",
+            "management.server.port=9091"
+    })
+    class ManagementPortPrometheusSecurityTests {
+
+        @Autowired
+        private MockMvc mockMvc;
+
+        @Autowired
+        private JwtTokenProvider jwtTokenProvider;
+
+        @MockitoBean
+        private AuthService authService;
+
+        @Test
+        void permitsPrometheusOnlyOnDistinctManagementPortWhileKeepingAppPortAndInfoProtected() throws Exception {
+            mockMvc.perform(get("/actuator/prometheus")
+                            .with(req -> {
+                                req.setLocalPort(8080);
+                                return req;
+                            }))
+                    .andExpect(status().isUnauthorized());
+
+            mockMvc.perform(get("/actuator/prometheus")
+                            .with(req -> {
+                                req.setLocalPort(9091);
+                                return req;
+                            }))
+                    .andExpect(status().isOk());
+
+            mockMvc.perform(get("/actuator/info")
+                            .with(req -> {
+                                req.setLocalPort(9091);
+                                return req;
+                            }))
+                    .andExpect(status().isUnauthorized());
+
+            mockMvc.perform(get("/api/v1/test-protected")
+                            .with(req -> {
+                                req.setLocalPort(9091);
+                                return req;
+                            }))
+                    .andExpect(status().isUnauthorized());
+
+            String token = jwtTokenProvider.generateToken(UUID.randomUUID(), "metrics@example.com");
+            mockMvc.perform(get("/actuator/prometheus")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                            .with(req -> {
+                                req.setLocalPort(8080);
+                                return req;
+                            }))
+                    .andExpect(status().isOk());
+
+            mockMvc.perform(get("/actuator/info")
+                            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                            .with(req -> {
+                                req.setLocalPort(9091);
+                                return req;
+                            }))
                     .andExpect(status().isOk());
         }
     }

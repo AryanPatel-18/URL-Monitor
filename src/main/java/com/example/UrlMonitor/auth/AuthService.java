@@ -138,6 +138,10 @@ public class AuthService {
         }
 
         User user = userOpt.get();
+        if (user.getPasswordHash() == null) {
+            passwordEncoder.matches(request.password(), DUMMY_BCRYPT_HASH);
+            throw AuthException.invalidCredentials();
+        }
         if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
             throw AuthException.invalidCredentials();
         }
