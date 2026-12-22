@@ -1,0 +1,80 @@
+# Multi-role production Prometheus scrape configuration for Monitor URLs (Phase 8: C-3).
+# Scrapes internal management port :9091 across all 6 independently deployable process roles
+# on the isolated Docker Compose backend network (never host-published).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: monitor-urls-api
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - api:9091
+        labels:
+          application: UrlMonitor
+          environment: prod
+          role: api
+
+  - job_name: monitor-urls-outbox
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - outbox:9091
+        labels:
+          application: UrlMonitor
+          environment: prod
+          role: outbox
+
+  - job_name: monitor-urls-scheduler
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - scheduler:9091
+        labels:
+          application: UrlMonitor
+          environment: prod
+          role: scheduler
+
+  - job_name: monitor-urls-worker
+    metrics_path: /actuator/prometheus
+    dns_sd_configs:
+      - names:
+          - worker
+        type: A
+        port: 9091
+        refresh_interval: 15s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: application
+        replacement: UrlMonitor
+      - source_labels: [__address__]
+        target_label: environment
+        replacement: prod
+      - source_labels: [__address__]
+        target_label: role
+        replacement: worker
+
+  - job_name: monitor-urls-result
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - result:9091
+        labels:
+          application: UrlMonitor
+          environment: prod
+          role: result
+
+  - job_name: monitor-urls-notification
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - notification:9091
+        labels:
+          application: UrlMonitor
+          environment: prod
+          role: notification

@@ -1,12 +1,18 @@
 package com.example.UrlMonitor.worker;
 
 import com.example.UrlMonitor.messaging.KafkaTopics;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Tag;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.kafka.autoconfigure.KafkaConfigBuilder;
+import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
@@ -15,12 +21,17 @@ import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.MicrometerConsumerListener;
+import org.springframework.kafka.core.MicrometerProducerListener;
 import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.ExponentialBackOff;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Kafka producer and manual-ack consumer configuration for Monitoring Workers (K-3, K-4, K-5, K-6).
@@ -34,10 +45,55 @@ import java.util.Map;
 @EnableConfigurationProperties(WorkerProperties.class)
 public class WorkerKafkaConfig {
 
+    private static final String KAFKA_ROLE_TAG = "kafka_role";
+    private static final String ROLE_WORKER = "worker";
+    private static final String ROLE_WORKER_RETRY = "worker-retry";
+
+    private final Supplier<MeterRegistry> meterRegistrySupplier;
+    private final Supplier<KafkaProperties> kafkaPropertiesSupplier;
+
+    public WorkerKafkaConfig() {
+        this(() -> null, () -> null);
+    }
+
+    public WorkerKafkaConfig(ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        this(meterRegistryProvider != null ? meterRegistryProvider::getIfAvailable : () -> null, () -> null);
+    }
+
+    @Autowired
+    public WorkerKafkaConfig(
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            ObjectProvider<KafkaProperties> kafkaPropertiesProvider) {
+        this(
+                meterRegistryProvider != null ? meterRegistryProvider::getIfAvailable : () -> null,
+                kafkaPropertiesProvider != null ? kafkaPropertiesProvider::getIfAvailable : () -> null
+        );
+    }
+
+    WorkerKafkaConfig(MeterRegistry meterRegistry) {
+        this(() -> meterRegistry, () -> null);
+    }
+
+    WorkerKafkaConfig(MeterRegistry meterRegistry, KafkaProperties kafkaProperties) {
+        this(() -> meterRegistry, () -> kafkaProperties);
+    }
+
+    private WorkerKafkaConfig(
+            Supplier<MeterRegistry> meterRegistrySupplier,
+            Supplier<KafkaProperties> kafkaPropertiesSupplier) {
+        this.meterRegistrySupplier = Objects.requireNonNull(
+                meterRegistrySupplier, "meterRegistrySupplier must not be null");
+        this.kafkaPropertiesSupplier = Objects.requireNonNull(
+                kafkaPropertiesSupplier, "kafkaPropertiesSupplier must not be null");
+    }
+
     @Bean(destroyMethod = "close")
     public WorkerKafkaClients workerKafkaClients(
             @Value("${spring.kafka.bootstrap-servers:localhost:9092}") String bootstrapServers) {
-        Map<String, Object> props = new HashMap<>();
+        KafkaProperties kafkaProperties = kafkaPropertiesSupplier.get();
+        Map<String, Object> props = (kafkaProperties != null)
+                ? new HashMap<>(KafkaConfigBuilder.of(kafkaProperties).producer().build())
+                : new HashMap<>();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.ACKS_CONFIG, "all");
         props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
@@ -47,6 +103,7 @@ public class WorkerKafkaConfig {
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
 
         DefaultKafkaProducerFactory<String, String> producerFactory = new DefaultKafkaProducerFactory<>(props);
+        attachProducerListener(producerFactory, ROLE_WORKER);
         KafkaTemplate<String, String> template = new KafkaTemplate<>(producerFactory);
         return new WorkerKafkaClients(producerFactory, template);
     }
@@ -61,6 +118,7 @@ public class WorkerKafkaConfig {
                 50
         );
         DefaultKafkaConsumerFactory<String, String> consumerFactory = new DefaultKafkaConsumerFactory<>(props);
+        attachConsumerListener(consumerFactory, ROLE_WORKER);
 
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
@@ -83,6 +141,7 @@ public class WorkerKafkaConfig {
                 3
         );
         DefaultKafkaConsumerFactory<String, String> consumerFactory = new DefaultKafkaConsumerFactory<>(props);
+        attachConsumerListener(consumerFactory, ROLE_WORKER_RETRY);
 
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
@@ -95,6 +154,20 @@ public class WorkerKafkaConfig {
         return factory;
     }
 
+    private void attachProducerListener(DefaultKafkaProducerFactory<String, String> factory, String role) {
+        MeterRegistry registry = meterRegistrySupplier.get();
+        if (registry != null) {
+            factory.addListener(new MicrometerProducerListener<>(registry, List.of(Tag.of(KAFKA_ROLE_TAG, role))));
+        }
+    }
+
+    private void attachConsumerListener(DefaultKafkaConsumerFactory<String, String> factory, String role) {
+        MeterRegistry registry = meterRegistrySupplier.get();
+        if (registry != null) {
+            factory.addListener(new MicrometerConsumerListener<>(registry, List.of(Tag.of(KAFKA_ROLE_TAG, role))));
+        }
+    }
+
     static DefaultErrorHandler createWorkerErrorHandler() {
         ExponentialBackOff backOff = new ExponentialBackOff(1000L, 2.0);
         backOff.setMaxInterval(15_000L);
@@ -105,11 +178,14 @@ public class WorkerKafkaConfig {
         return errorHandler;
     }
 
-    private static Map<String, Object> baseConsumerProps(
+    private Map<String, Object> baseConsumerProps(
             String bootstrapServers,
             String groupId,
             int maxPollRecords) {
-        Map<String, Object> props = new HashMap<>();
+        KafkaProperties kafkaProperties = kafkaPropertiesSupplier.get();
+        Map<String, Object> props = (kafkaProperties != null)
+                ? new HashMap<>(KafkaConfigBuilder.of(kafkaProperties).consumer().build())
+                : new HashMap<>();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);

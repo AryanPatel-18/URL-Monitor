@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementSetter;
 import org.springframework.jdbc.core.RowMapper;
@@ -48,6 +49,7 @@ import org.springframework.mail.MailPreparationException;
 import org.springframework.mail.MailSendException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
@@ -63,6 +65,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -77,6 +80,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -238,6 +242,10 @@ class NotificationWorkerTests {
             assertThat(properties.getClaimLeaseSeconds()).isEqualTo(45L);
             assertThat(properties.getSendTimeoutMs()).isEqualTo(5000L);
             assertThat(properties.getFrom()).isEmpty();
+            assertThat(properties.getRetentionDays()).isEqualTo(90);
+            assertThat(properties.getRetentionCleanupIntervalMs()).isEqualTo(3_600_000L);
+            assertThat(properties.getRetentionInitialDelayMs()).isEqualTo(60_000L);
+            assertThat(properties.getRetentionDeleteBatchSize()).isEqualTo(1000);
         }
 
         @Test
@@ -273,6 +281,23 @@ class NotificationWorkerTests {
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> properties.setSendTimeoutMs(0L))
                     .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> properties.setRetentionDays(0))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> properties.setRetentionCleanupIntervalMs(0L))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> properties.setRetentionInitialDelayMs(-1L))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> properties.setRetentionDeleteBatchSize(0))
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            properties.setRetentionDays(30);
+            properties.setRetentionCleanupIntervalMs(120_000L);
+            properties.setRetentionInitialDelayMs(0L);
+            properties.setRetentionDeleteBatchSize(250);
+            assertThat(properties.getRetentionDays()).isEqualTo(30);
+            assertThat(properties.getRetentionCleanupIntervalMs()).isEqualTo(120_000L);
+            assertThat(properties.getRetentionInitialDelayMs()).isEqualTo(0L);
+            assertThat(properties.getRetentionDeleteBatchSize()).isEqualTo(250);
 
             properties.setKafkaConsumerGroup("  custom-group  ");
             properties.setFrom("  alerts@example.com  ");
@@ -1944,6 +1969,103 @@ class NotificationWorkerTests {
             verify(dlqAck).acknowledge();
             assertThat(registry.get("monitor.urls.notification.dead.letter").counter().count()).isZero();
         }
+
+        @Test
+        void routesExpiredRetentionWindowEventsToDlqWithoutClaimOrEmailSend() throws Exception {
+            Instant now = Instant.parse("2026-12-06T01:00:00Z");
+            MutableClock clock = new MutableClock(now);
+            NotificationProperties props = new NotificationProperties(); // default retentionDays=90
+            SimpleMeterRegistry registry = new SimpleMeterRegistry();
+            NotificationMetrics metrics = new NotificationMetrics(registry);
+            NotificationLogStore logStore = mock(NotificationLogStore.class);
+            EmailSender emailSender = mock(EmailSender.class);
+            List<ProducerRecord<String, String>> sent = new ArrayList<>();
+            NotificationService service = new NotificationService(
+                    logStore, emailSender, mockKafkaTemplate(sent, null), props, OBJECT_MAPPER, metrics, clock);
+
+            // 1. Event older than 90 days (90d + 1s ago) -> DLQ with expired_retention_window, no DB claim or email
+            NotificationEvent expired = new NotificationEvent(
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    NotificationLog.TYPE_INCIDENT_OPENED,
+                    now.minus(Duration.ofDays(90)).minusSeconds(1),
+                    3
+            );
+            assertThat(service.shouldSkipRetrySleep(expired)).isTrue();
+
+            Acknowledgment expiredAck = mock(Acknowledgment.class);
+            service.handleRecord(
+                    new ConsumerRecord<>(KafkaTopics.NOTIFICATIONS, 0, 10L, expired.incidentId().toString(),
+                            OBJECT_MAPPER.writeValueAsString(expired)),
+                    0,
+                    expiredAck
+            );
+
+            verify(expiredAck).acknowledge();
+            verify(logStore, never()).loadContext(any());
+            verify(logStore, never()).claimForDelivery(any(), anyLong());
+            verify(emailSender, never()).send(any());
+            assertThat(sent).hasSize(1);
+            assertThat(sent.get(0).topic()).isEqualTo(KafkaTopics.NOTIFICATIONS_DLQ);
+            assertThat(sent.get(0).key()).isEqualTo(expired.incidentId().toString());
+            assertThat(headerValue(sent.get(0), NotificationService.HEADER_DLQ_REASON))
+                    .isEqualTo("expired_retention_window");
+            assertThat(registry.get("monitor.urls.notification.dead.letter").counter().count()).isEqualTo(1.0);
+
+            // 2. Event inside retention window (exact cutoff boundary now - 90d) -> delivered normally
+            NotificationEvent boundary = new NotificationEvent(
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    UUID.randomUUID(),
+                    NotificationLog.TYPE_INCIDENT_RESOLVED,
+                    now.minus(Duration.ofDays(90)),
+                    2
+            );
+            EmailSender.NotificationContext boundaryCtx = sampleContext(boundary, true, boundary.occurredAt(), 2);
+            UUID boundaryLogId = UUID.randomUUID();
+            when(logStore.loadContext(boundary)).thenReturn(Optional.of(boundaryCtx));
+            when(logStore.claimForDelivery(boundary, 45L))
+                    .thenReturn(NotificationLogStore.ClaimResult.claimed(boundaryLogId, 1));
+            when(emailSender.send(boundaryCtx)).thenReturn(EmailSender.EmailDeliveryResult.success());
+            when(logStore.markSent(boundaryLogId, 1)).thenReturn(true);
+
+            Acknowledgment boundaryAck = mock(Acknowledgment.class);
+            service.handleRecord(
+                    new ConsumerRecord<>(KafkaTopics.NOTIFICATIONS, 0, 11L, boundary.incidentId().toString(),
+                            OBJECT_MAPPER.writeValueAsString(boundary)),
+                    0,
+                    boundaryAck
+            );
+
+            verify(logStore).claimForDelivery(boundary, 45L);
+            verify(emailSender).send(boundaryCtx);
+            verify(logStore).markSent(boundaryLogId, 1);
+            verify(boundaryAck).acknowledge();
+            assertThat(registry.get("monitor.urls.notification.emails.sent").counter().count()).isEqualTo(1.0);
+
+            // 3. Broker failure on expired-event DLQ publish leaves offset unacked and does not increment DLQ metric
+            NotificationService failingBrokerService = new NotificationService(
+                    logStore,
+                    emailSender,
+                    mockKafkaTemplate(new ArrayList<>(), KafkaTopics.NOTIFICATIONS_DLQ),
+                    props,
+                    OBJECT_MAPPER,
+                    metrics,
+                    clock
+            );
+            Acknowledgment unacked = mock(Acknowledgment.class);
+            assertThatThrownBy(() -> failingBrokerService.handleRecord(
+                    new ConsumerRecord<>(KafkaTopics.NOTIFICATIONS, 0, 12L, expired.incidentId().toString(),
+                            OBJECT_MAPPER.writeValueAsString(expired)),
+                    0,
+                    unacked
+            )).isInstanceOf(IllegalStateException.class);
+            verify(unacked, never()).acknowledge();
+            assertThat(registry.get("monitor.urls.notification.dead.letter").counter().count()).isEqualTo(1.0);
+        }
     }
 
     @Nested
@@ -2071,6 +2193,155 @@ class NotificationWorkerTests {
             }
             verify(interruptAck, never()).acknowledge();
             verify(logStore, never()).claimForDelivery(eq(intEv), anyLong());
+        }
+    }
+
+    @Nested
+    class NotificationRetentionJobTests {
+
+        @Test
+        void loopsBatchedDeletionUntilLessThanBatchSizeDeletedAndUpdatesMetric() {
+            Instant now = Instant.parse("2026-12-08T10:00:00Z");
+            JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+            NotificationProperties props = new NotificationProperties();
+            props.setRetentionDays(90);
+            props.setRetentionDeleteBatchSize(500);
+            ProcessRoleProperties roleProps = new ProcessRoleProperties();
+            roleProps.setActive(ProcessRoleProperties.Role.NOTIFICATION);
+            SimpleMeterRegistry registry = new SimpleMeterRegistry();
+            NotificationMetrics metrics = new NotificationMetrics(registry);
+            Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
+
+            NotificationRetentionJob job = new NotificationRetentionJob(
+                    jdbcTemplate, props, roleProps, metrics, fixedClock);
+
+            AtomicInteger calls = new AtomicInteger(0);
+            when(jdbcTemplate.update(eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), eq(500)))
+                    .thenAnswer(inv -> switch (calls.getAndIncrement()) {
+                        case 0 -> 500;
+                        case 1 -> 500;
+                        default -> 125;
+                    });
+
+            job.runRetentionCleanup();
+
+            verify(jdbcTemplate, times(3)).update(
+                    eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL),
+                    eq(OffsetDateTime.ofInstant(now.minus(Duration.ofDays(90)), ZoneOffset.UTC)),
+                    eq(500));
+            assertThat(registry.get("monitor.urls.notification.retention.deleted").counter().count())
+                    .isEqualTo(1125.0);
+
+            // Role gate skips cleanup when NOTIFICATION is not enabled
+            roleProps.setActive(ProcessRoleProperties.Role.API);
+            job.runRetentionCleanup();
+            roleProps.setActive(ProcessRoleProperties.Role.RESULT);
+            job.runRetentionCleanup();
+            verify(jdbcTemplate, times(3)).update(
+                    eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), anyInt());
+        }
+
+        @Test
+        void supportsTwoArgAndThreeArgOverloadsAndCapsScheduledCleanupAtMaxBatches() {
+            Instant now = Instant.parse("2026-12-08T10:00:00Z");
+            JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+            NotificationProperties props = new NotificationProperties();
+            props.setRetentionDays(90);
+            props.setRetentionDeleteBatchSize(100);
+            ProcessRoleProperties roleProps = new ProcessRoleProperties();
+            roleProps.setActive(ProcessRoleProperties.Role.NOTIFICATION);
+            SimpleMeterRegistry registry = new SimpleMeterRegistry();
+            NotificationMetrics metrics = new NotificationMetrics(registry);
+            Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
+
+            NotificationRetentionJob job = new NotificationRetentionJob(
+                    jdbcTemplate, props, roleProps, metrics, fixedClock);
+
+            when(jdbcTemplate.update(eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), eq(100)))
+                    .thenReturn(100);
+
+            job.runRetentionCleanup();
+
+            verify(jdbcTemplate, times(NotificationRetentionJob.DEFAULT_MAX_CLEANUP_BATCHES)).update(
+                    eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), eq(100));
+            assertThat(registry.get("monitor.urls.notification.retention.deleted").counter().count())
+                    .isEqualTo(NotificationRetentionJob.DEFAULT_MAX_CLEANUP_BATCHES * 100.0);
+
+            // Verify 2-arg overload continues until deleted < batchSize without 50-batch cap
+            AtomicInteger twoArgCalls = new AtomicInteger(0);
+            when(jdbcTemplate.update(eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), eq(50)))
+                    .thenAnswer(inv -> twoArgCalls.getAndIncrement() < 55 ? 50 : 12);
+
+            long twoArgDeleted = job.pruneTerminalLogsOlderThan(now.minus(Duration.ofDays(90)), 50);
+            assertThat(twoArgDeleted).isEqualTo(55L * 50L + 12L);
+            verify(jdbcTemplate, times(56)).update(
+                    eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), eq(50));
+
+            // Verify 3-arg overload bounds and argument validation
+            assertThatThrownBy(() -> job.pruneTerminalLogsOlderThan(null, 100))
+                    .isInstanceOf(NullPointerException.class);
+            assertThatThrownBy(() -> job.pruneTerminalLogsOlderThan(now, 0))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> job.pruneTerminalLogsOlderThan(now, 100, 0))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+
+        @Test
+        void usesSkipLockedTerminalOnlyPredicateRecordsCommittedBatchesAndIsolatesDbErrors() {
+            assertThat(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL)
+                    .contains("FOR UPDATE SKIP LOCKED")
+                    .contains("delivery_status IN ('SENT', 'SKIPPED', 'DEAD_LETTER')")
+                    .contains("updated_at < ?")
+                    .doesNotContain("PENDING", "FAILED_RETRYABLE", "incidents");
+
+            Instant now = Instant.parse("2026-12-08T10:00:00Z");
+            JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+            NotificationProperties props = new NotificationProperties();
+            props.setRetentionDeleteBatchSize(100);
+            ProcessRoleProperties roleProps = new ProcessRoleProperties();
+            roleProps.setActive(ProcessRoleProperties.Role.NOTIFICATION);
+            SimpleMeterRegistry registry = new SimpleMeterRegistry();
+            NotificationMetrics metrics = new NotificationMetrics(registry);
+            Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
+
+            NotificationRetentionJob job = new NotificationRetentionJob(
+                    jdbcTemplate, props, roleProps, metrics, fixedClock);
+
+            AtomicInteger calls = new AtomicInteger(0);
+            when(jdbcTemplate.update(eq(NotificationRetentionJob.DELETE_TERMINAL_LOGS_BATCH_SQL), any(), eq(100)))
+                    .thenAnswer(inv -> {
+                        if (calls.getAndIncrement() == 0) {
+                            return 100;
+                        }
+                        throw new QueryTimeoutException("transient lock timeout");
+                    });
+
+            job.runRetentionCleanup();
+
+            // Batch 1 committed 100 rows before batch 2 failed -> metric still incremented, no exception propagated
+            assertThat(registry.get("monitor.urls.notification.retention.deleted").counter().count())
+                    .isEqualTo(100.0);
+        }
+
+        @Test
+        void notificationConfigEnablesSchedulingOutsideTestProfileOnly() {
+            new ApplicationContextRunner()
+                    .withUserConfiguration(NotificationConfig.class)
+                    .withPropertyValues("spring.profiles.active=notification")
+                    .run(ctx -> {
+                        assertThat(ctx).hasNotFailed();
+                        assertThat(ctx).hasSingleBean(NotificationProperties.class);
+                        assertThat(ctx).hasSingleBean(ScheduledAnnotationBeanPostProcessor.class);
+                    });
+
+            new ApplicationContextRunner()
+                    .withUserConfiguration(NotificationConfig.class)
+                    .withPropertyValues("spring.profiles.active=test")
+                    .run(ctx -> {
+                        assertThat(ctx).hasNotFailed();
+                        assertThat(ctx).hasSingleBean(NotificationProperties.class);
+                        assertThat(ctx.getBeansOfType(ScheduledAnnotationBeanPostProcessor.class)).isEmpty();
+                    });
         }
     }
 }

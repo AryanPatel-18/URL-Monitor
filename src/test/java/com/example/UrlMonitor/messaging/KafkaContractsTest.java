@@ -1,9 +1,12 @@
 package com.example.UrlMonitor.messaging;
 
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.config.TopicConfig;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,11 +63,123 @@ class KafkaContractsTest {
         assertThat(notificationsDlq.name()).isEqualTo("notifications.dlq");
         assertThat(notificationsDlq.numPartitions()).isEqualTo(3);
         assertThat(notificationsDlq.replicationFactor()).isEqualTo((short) 1);
+
+        // K-9 cleanup.policy=delete, tiered retention.ms (24h/7d/30d), and K-2 min.insync.replicas=1
+        assertTopicRetentionAndIsr(configEvents, "604800000", "1");
+        assertTopicRetentionAndIsr(checksDue, "86400000", "1");
+        assertTopicRetentionAndIsr(checksDueRetry, "86400000", "1");
+        assertTopicRetentionAndIsr(checksDueDlq, "2592000000", "1");
+        assertTopicRetentionAndIsr(checksResults, "86400000", "1");
+        assertTopicRetentionAndIsr(checksResultsDlq, "2592000000", "1");
+        assertTopicRetentionAndIsr(notifications, "604800000", "1");
+        assertTopicRetentionAndIsr(notificationsRetry, "604800000", "1");
+        assertTopicRetentionAndIsr(notificationsDlq, "2592000000", "1");
     }
 
     @Test
     void topicConfigRejectsNonPositiveReplicationFactor() {
         assertThatIllegalArgumentException().isThrownBy(() -> new KafkaTopicConfig(0));
+    }
+
+    @Test
+    void topicConfigBindsHaAndScaleUpOverridesAndRejectsInvalidBounds() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(KafkaTopicConfig.class)
+                .withPropertyValues(
+                        "monitor.kafka.topic-replication-factor=3",
+                        "monitor.kafka.min-insync-replicas=2",
+                        "monitor.kafka.partitions.config-events=6",
+                        "monitor.kafka.partitions.checks-due=12",
+                        "monitor.kafka.partitions.checks-due-retry=6",
+                        "monitor.kafka.partitions.checks-due-dlq=6",
+                        "monitor.kafka.partitions.checks-results=12",
+                        "monitor.kafka.partitions.checks-results-dlq=6",
+                        "monitor.kafka.partitions.notifications=6",
+                        "monitor.kafka.partitions.notifications-retry=6",
+                        "monitor.kafka.partitions.notifications-dlq=6",
+                        "monitor.kafka.retention-ms.config-events=1209600000",
+                        "monitor.kafka.retention-ms.checks-due=43200000",
+                        "monitor.kafka.retention-ms.checks-due-retry=43200000",
+                        "monitor.kafka.retention-ms.checks-due-dlq=5184000000",
+                        "monitor.kafka.retention-ms.checks-results=43200000",
+                        "monitor.kafka.retention-ms.checks-results-dlq=5184000000",
+                        "monitor.kafka.retention-ms.notifications=1209600000",
+                        "monitor.kafka.retention-ms.notifications-retry=1209600000",
+                        "monitor.kafka.retention-ms.notifications-dlq=5184000000"
+                )
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    KafkaTopicConfig haConfig = ctx.getBean(KafkaTopicConfig.class);
+
+                    NewTopic checksDue = haConfig.checksDueTopic();
+                    NewTopic checksResults = haConfig.checksResultsTopic();
+                    NewTopic configEvents = haConfig.monitorConfigEventsTopic();
+                    NewTopic notificationsDlq = haConfig.notificationsDlqTopic();
+
+                    for (NewTopic topic : List.of(
+                            configEvents,
+                            checksDue,
+                            haConfig.checksDueRetryTopic(),
+                            haConfig.checksDueDlqTopic(),
+                            checksResults,
+                            haConfig.checksResultsDlqTopic(),
+                            haConfig.notificationsTopic(),
+                            haConfig.notificationsRetryTopic(),
+                            notificationsDlq
+                    )) {
+                        assertThat(topic.replicationFactor()).isEqualTo((short) 3);
+                        assertThat(topic.configs())
+                                .containsEntry(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_DELETE)
+                                .containsEntry(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2");
+                    }
+
+                    assertThat(checksDue.numPartitions()).isEqualTo(12);
+                    assertThat(checksResults.numPartitions()).isEqualTo(12);
+                    assertThat(configEvents.numPartitions()).isEqualTo(6);
+                    assertThat(checksDue.configs()).containsEntry(TopicConfig.RETENTION_MS_CONFIG, "43200000");
+                    assertThat(configEvents.configs()).containsEntry(TopicConfig.RETENTION_MS_CONFIG, "1209600000");
+                    assertThat(notificationsDlq.configs()).containsEntry(TopicConfig.RETENTION_MS_CONFIG, "5184000000");
+                });
+
+        // Invalid minInSyncReplicas (< 1 or > replicationFactor)
+        assertThatIllegalArgumentException().isThrownBy(() -> new KafkaTopicConfig(
+                1, 0,
+                3, 6, 3, 3, 6, 3, 3, 3, 3,
+                604800000L, 86400000L, 86400000L, 2592000000L,
+                86400000L, 2592000000L, 604800000L, 604800000L, 2592000000L
+        ));
+        assertThatIllegalArgumentException().isThrownBy(() -> new KafkaTopicConfig(
+                1, 2,
+                3, 6, 3, 3, 6, 3, 3, 3, 3,
+                604800000L, 86400000L, 86400000L, 2592000000L,
+                86400000L, 2592000000L, 604800000L, 604800000L, 2592000000L
+        ));
+
+        // Invalid partition count (< 1)
+        assertThatIllegalArgumentException().isThrownBy(() -> new KafkaTopicConfig(
+                1, 1,
+                3, 0, 3, 3, 6, 3, 3, 3, 3,
+                604800000L, 86400000L, 86400000L, 2592000000L,
+                86400000L, 2592000000L, 604800000L, 604800000L, 2592000000L
+        ));
+
+        // Invalid retentionMs (< 1)
+        assertThatIllegalArgumentException().isThrownBy(() -> new KafkaTopicConfig(
+                1, 1,
+                3, 6, 3, 3, 6, 3, 3, 3, 3,
+                604800000L, 86400000L, 86400000L, 0L,
+                86400000L, 2592000000L, 604800000L, 604800000L, 2592000000L
+        ));
+    }
+
+    private static void assertTopicRetentionAndIsr(
+            NewTopic topic,
+            String expectedRetentionMs,
+            String expectedMinIsr) {
+        assertThat(topic.configs())
+                .containsEntry(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_DELETE)
+                .containsEntry(TopicConfig.RETENTION_MS_CONFIG, expectedRetentionMs)
+                .containsEntry(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, expectedMinIsr);
     }
 
     @Test

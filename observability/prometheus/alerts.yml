@@ -1,0 +1,164 @@
+groups:
+  - name: monitor-urls-pipeline-alerts
+    rules:
+      - alert: MonitorUrlsTargetDown
+        expr: max(up{application="UrlMonitor"}) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "All UrlMonitor scrape targets down"
+          description: "Prometheus has failed to scrape /actuator/prometheus on :9091 across all targets for 1m."
+
+      - alert: MonitorUrlsInstanceDown
+        expr: up{application="UrlMonitor"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "UrlMonitor role instance down ({{ $labels.job }} / {{ $labels.instance }})"
+          description: "Prometheus has failed to scrape /actuator/prometheus on :9091 for {{ $labels.job }} / {{ $labels.instance }} for 1m."
+
+      - alert: SchedulerTickLagSloWarning
+        expr: histogram_quantile(0.95, sum by (le, process_role) (rate(monitor_urls_scheduler_tick_lag_seconds_bucket[5m]))) > 0.25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scheduler p95 tick lag exceeded 250ms SLO"
+          description: "Scheduler p95 tick lag is {{ $value | humanizeDuration }} (PERF-01 threshold 250ms)."
+
+      - alert: SchedulerTickLagCritical
+        expr: monitor_urls_scheduler_tick_lag_ms > 1000
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scheduler tick lag exceeded 1000ms"
+          description: "Latest scheduler tick lag is {{ $value }}ms for 1m (process_role={{ $labels.process_role }})."
+
+      - alert: SchedulerDispatchExpired
+        expr: increase(monitor_urls_scheduler_dispatch_retries_total{reason="expired"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scheduler check dispatches expired before Kafka ack"
+          description: "{{ $value }} due checks expired within their interval in the last 5m."
+
+      - alert: OutboxBacklogHigh
+        expr: monitor_urls_outbox_backlog > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional outbox PENDING backlog > 100"
+          description: "Outbox backlog is {{ $value }} pending rows."
+
+      - alert: OutboxPublishPermanentFailure
+        expr: increase(monitor_urls_outbox_publish_total{outcome="failure"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Outbox event marked FAILED after max retries"
+          description: "{{ $value }} outbox event(s) permanently failed in the last 5m."
+
+      - alert: WorkerConcurrencySaturation
+        expr: monitor_urls_worker_active_concurrency >= 45
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Monitoring worker concurrency near saturation (>= 45/50)"
+          description: "Worker active HTTP concurrency is {{ $value }} (process_role={{ $labels.process_role }})."
+
+      - alert: WorkerDlqMessages
+        expr: increase(monitor_urls_worker_dlq_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Monitoring worker routed messages to checks.due.dlq"
+          description: "{{ $value }} message(s) moved to checks.due.dlq (reason={{ $labels.reason }})."
+
+      - alert: WorkerTimeoutRateHigh
+        expr: rate(monitor_urls_worker_timeouts_total[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Monitoring worker HTTP timeout rate > 1/s"
+          description: "Worker HTTP timeout rate is {{ $value }}/s over the last 5m."
+
+      - alert: WorkerStaleJobsHigh
+        expr: rate(monitor_urls_worker_stale_jobs_discarded_total[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Monitoring worker discarding stale jobs (> 1/s)"
+          description: "Stale discard rate is {{ $value }}/s; check worker capacity or Kafka lag."
+
+      - alert: ResultProcessorDlqMessages
+        expr: increase(monitor_urls_result_dlq_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Result processor routed messages to checks.results.dlq"
+          description: "{{ $value }} invalid/poison result(s) moved to checks.results.dlq."
+
+      - alert: NotificationDeliveryFailuresHigh
+        expr: increase(monitor_urls_notification_delivery_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Notification email delivery failures detected"
+          description: "{{ $value }} notification delivery failure(s) occurred in the last 5m."
+
+      - alert: NotificationDeadLetterMessages
+        expr: increase(monitor_urls_notification_dead_letter_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Notification event routed to notifications.dlq"
+          description: "{{ $value }} notification(s) entered DEAD_LETTER in the last 5m."
+
+      - alert: ApiLatencySloBreach
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri!~"/actuator.*"}[5m]))) > 0.3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency exceeded 300ms SLO"
+          description: "API HTTP p95 latency is {{ $value | humanizeDuration }} (SLO < 300ms)."
+
+      - alert: ApiServer5xxRateHigh
+        expr: sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*",status=~"5.."}[5m])) / sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API HTTP 5xx error ratio exceeded 1%"
+          description: "API 5xx error rate is {{ $value | humanizePercentage }} over the last 5m."
+
+      - alert: HikariPoolSaturation
+        expr: hikaricp_connections_pending > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HikariCP threads waiting for DB connection"
+          description: "{{ $value }} thread(s) pending on pool {{ $labels.pool }}."
+
+      - alert: KafkaConsumerLagHigh
+        expr: max by (kafka_role, client_id) (kafka_consumer_fetch_manager_records_lag_max) > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka consumer lag exceeded 500 records"
+          description: "Consumer {{ $labels.client_id }} (role={{ $labels.kafka_role }}) has lag {{ $value }}."

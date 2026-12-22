@@ -140,11 +140,22 @@ public class NotificationService {
         if (event == null || event.incidentId() == null || event.notificationType() == null) {
             return true;
         }
+        if (isExpiredRetentionWindow(event)) {
+            return true;
+        }
         Optional<String> statusOpt = logStore.findDeliveryStatus(event.incidentId(), event.notificationType());
         if (statusOpt.isPresent() && TERMINAL_STATUSES.contains(statusOpt.get())) {
             return true;
         }
         return logStore.loadContext(event).isEmpty();
+    }
+
+    private boolean isExpiredRetentionWindow(NotificationEvent event) {
+        if (event.occurredAt() == null) {
+            return false;
+        }
+        Instant retentionCutoff = clock.instant().minus(Duration.ofDays(properties.getRetentionDays()));
+        return event.occurredAt().isBefore(retentionCutoff);
     }
 
     public void handleRecord(
@@ -173,10 +184,31 @@ public class NotificationService {
         NotificationEvent event = parsed.event();
         String incidentKey = event.incidentId().toString();
 
+        if (isExpiredRetentionWindow(event)) {
+            log.warn("Routing expired NotificationEvent eventId={} incidentId={} occurredAt={} older than retentionDays={} to {}",
+                    event.eventId(), event.incidentId(), event.occurredAt(),
+                    properties.getRetentionDays(), KafkaTopics.NOTIFICATIONS_DLQ);
+            if (publishDlqAndAwait(
+                    record,
+                    incidentKey,
+                    "expired_retention_window",
+                    currentAttempt,
+                    "NotificationEvent occurredAt precedes notification retention window")) {
+                if (metrics != null) {
+                    metrics.incrementDeadLetter();
+                }
+                ack(acknowledgment);
+            }
+            return;
+        }
+
         Optional<EmailSender.NotificationContext> ctxOpt = logStore.loadContext(event);
         if (ctxOpt.isEmpty()) {
             log.info("Skipping notification for missing/deleted incident eventId={} incidentId={} monitorRequestId={} type={}",
                     event.eventId(), event.incidentId(), event.monitorRequestId(), event.notificationType());
+            if (metrics != null) {
+                metrics.incrementSkipped();
+            }
             ack(acknowledgment);
             return;
         }
@@ -218,6 +250,12 @@ public class NotificationService {
                 }
                 return;
             }
+            if (skipOutcome == NotificationLogStore.SkipOutcome.SKIPPED
+                    || skipOutcome == NotificationLogStore.SkipOutcome.DELETED_ENTITY) {
+                if (metrics != null) {
+                    metrics.incrementSkipped();
+                }
+            }
             log.info("Skipped unverified notification eventId={} incidentId={} userId={} type={} outcome={}",
                     event.eventId(), event.incidentId(), event.userId(), event.notificationType(), skipOutcome);
             ack(acknowledgment);
@@ -231,6 +269,9 @@ public class NotificationService {
             case DELETED_ENTITY -> {
                 log.info("Skipping notification after FK deletion eventId={} incidentId={} type={}",
                         event.eventId(), event.incidentId(), event.notificationType());
+                if (metrics != null) {
+                    metrics.incrementSkipped();
+                }
                 ack(acknowledgment);
                 return;
             }

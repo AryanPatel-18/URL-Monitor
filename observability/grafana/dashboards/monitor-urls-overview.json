@@ -110,7 +110,7 @@
       "targets": [
         {
           "expr": "monitor_urls_outbox_backlog",
-          "legendFormat": "pending outbox events",
+          "legendFormat": "pending outbox events [{{process_role}} / {{instance}}]",
           "refId": "A"
         }
       ]
@@ -153,7 +153,7 @@
       "targets": [
         {
           "expr": "monitor_urls_worker_active_concurrency",
-          "legendFormat": "active HTTP checks [{{process_role}}]",
+          "legendFormat": "active HTTP checks [{{process_role}} / {{instance}}]",
           "refId": "A"
         }
       ]
@@ -381,22 +381,22 @@
       "targets": [
         {
           "expr": "hikaricp_connections_active",
-          "legendFormat": "active",
+          "legendFormat": "active [{{process_role}} / {{instance}}]",
           "refId": "A"
         },
         {
           "expr": "hikaricp_connections_idle",
-          "legendFormat": "idle",
+          "legendFormat": "idle [{{process_role}} / {{instance}}]",
           "refId": "B"
         },
         {
           "expr": "hikaricp_connections_pending",
-          "legendFormat": "pending",
+          "legendFormat": "pending [{{process_role}} / {{instance}}]",
           "refId": "C"
         },
         {
           "expr": "hikaricp_connections_max",
-          "legendFormat": "max",
+          "legendFormat": "max [{{process_role}} / {{instance}}]",
           "refId": "D"
         }
       ]
@@ -413,18 +413,18 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "kafka_consumer_fetch_manager_records_lag_max",
-          "legendFormat": "max consumer lag",
+          "expr": "max by (kafka_role, client_id) (kafka_consumer_fetch_manager_records_lag_max)",
+          "legendFormat": "max consumer lag [{{kafka_role}} / {{client_id}}]",
           "refId": "A"
         },
         {
-          "expr": "rate(kafka_producer_record_send_total[1m])",
-          "legendFormat": "producer sends/s",
+          "expr": "sum by (kafka_role, client_id) (rate(kafka_producer_record_send_total[1m]))",
+          "legendFormat": "producer sends/s [{{kafka_role}} / {{client_id}}]",
           "refId": "B"
         },
         {
-          "expr": "rate(kafka_producer_record_error_total[1m])",
-          "legendFormat": "producer errors/s",
+          "expr": "sum by (kafka_role, client_id) (rate(kafka_producer_record_error_total[1m]))",
+          "legendFormat": "producer errors/s [{{kafka_role}} / {{client_id}}]",
           "refId": "C"
         }
       ]
@@ -441,9 +441,215 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum by (id) (jvm_memory_used_bytes{area=\"heap\"})",
-          "legendFormat": "{{id}}",
+          "expr": "sum by (id, process_role, instance) (jvm_memory_used_bytes{area=\"heap\"})",
+          "legendFormat": "{{id}} [{{process_role}} / {{instance}}]",
           "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.3 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 47 },
+      "id": 18,
+      "title": "API HTTP p95 Latency (SLO 300ms)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, uri) (rate(http_server_requests_seconds_bucket{uri!~\"/actuator.*\"}[5m])))",
+          "legendFormat": "p95 {{uri}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri!~\"/actuator.*\"}[5m])))",
+          "legendFormat": "overall API p95",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 54 },
+      "id": 600,
+      "title": "Phase 3-6 Pipeline Reliability, Test-All & Firing Alerts",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 55 },
+      "id": 19,
+      "title": "Firing Prometheus Alerts",
+      "type": "table",
+      "targets": [
+        {
+          "expr": "ALERTS{alertstate=\"firing\"}",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "{{alertname}} ({{severity}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 55 },
+      "id": 20,
+      "title": "Scheduler Tick Duration, In-Flight, Retries & Config/Recovery",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_scheduler_tick_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 tick duration (s)",
+          "refId": "A"
+        },
+        {
+          "expr": "monitor_urls_scheduler_in_flight_dispatches",
+          "legendFormat": "in-flight dispatches",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(monitor_urls_scheduler_kafka_publish_latency_seconds_bucket[5m])))",
+          "legendFormat": "p95 kafka publish {{outcome}} (s)",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (reason) (rate(monitor_urls_scheduler_dispatch_retries_total[5m]))",
+          "legendFormat": "dispatch {{reason}}/s",
+          "refId": "D"
+        },
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_scheduler_config_events_total[5m]))",
+          "legendFormat": "config events {{outcome}}/s",
+          "refId": "E"
+        },
+        {
+          "expr": "sum by (action) (rate(monitor_urls_scheduler_missed_executions_total[5m]))",
+          "legendFormat": "missed {{action}}/s",
+          "refId": "F"
+        },
+        {
+          "expr": "rate(monitor_urls_scheduler_startup_recovery_duration_seconds_sum[5m]) / clamp_min(rate(monitor_urls_scheduler_startup_recovery_duration_seconds_count[5m]), 1e-9)",
+          "legendFormat": "avg startup recovery (s)",
+          "refId": "G"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 62 },
+      "id": 21,
+      "title": "Worker Publish, Retry, DLQ & Config Cache",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_worker_results_published_total[5m]))",
+          "legendFormat": "published {{outcome}}/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_worker_retries_total[5m]))",
+          "legendFormat": "retries {{outcome}}/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (reason) (rate(monitor_urls_worker_dlq_total[5m]))",
+          "legendFormat": "dlq {{reason}}/s",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_worker_config_cache_total[5m]))",
+          "legendFormat": "config cache {{outcome}}/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 62 },
+      "id": 22,
+      "title": "Result Out-of-Order, Retention, DLQ & Notifications",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(monitor_urls_result_out_of_order_skipped_total[5m])",
+          "legendFormat": "out-of-order skipped/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(monitor_urls_result_retention_deleted_total[5m])",
+          "legendFormat": "retention deleted/s",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(monitor_urls_result_dlq_total[5m])",
+          "legendFormat": "result dlq/s",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_result_notifications_total[5m]))",
+          "legendFormat": "result notifications {{outcome}}/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 62 },
+      "id": 23,
+      "title": "Notification Skipped/Retention & Bulk Test-All Throughput / p95",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "rate(monitor_urls_notification_skipped_total[5m])",
+          "legendFormat": "notifications skipped/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (outcome) (rate(monitor_urls_testall_executions_total[5m]))",
+          "legendFormat": "test-all {{outcome}}/s",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(monitor_urls_testall_duration_seconds_bucket[5m])))",
+          "legendFormat": "test-all p95 duration (s)",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(monitor_urls_notification_retention_deleted_total[5m])",
+          "legendFormat": "notification retention deleted/s",
+          "refId": "D"
         }
       ]
     }
@@ -455,5 +661,5 @@
   "time": { "from": "now-1h", "to": "now" },
   "title": "Monitor URLs — Overview",
   "uid": "monitor-urls-overview",
-  "version": 1
+  "version": 2
 }

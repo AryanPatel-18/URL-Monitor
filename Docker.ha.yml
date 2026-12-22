@@ -1,0 +1,134 @@
+# ==============================================================================
+# 3-Broker Apache Kafka 3.9.0 KRaft High-Availability Overlay (Phase 8: C-5/K-2)
+# ==============================================================================
+# Usage:
+#   docker compose -f Docker.yml -f Docker.prod.yml -f Docker.ha.yml up -d --build
+#
+# IMPORTANT TOPOLOGY DISCLAIMER (C-5 / K-2):
+#   Running 3 KRaft brokers on a single VM/Docker host provides tolerance ONLY
+#   for individual broker-process crashes and rolling restarts (RF=3,
+#   min.insync.replicas=2, producer acks=all). It does NOT protect against host
+#   OS panics, host power loss, or underlying disk failure. True node/disk HA
+#   requires spreading brokers across separate physical/virtual hosts or disks.
+#
+# Note: Namespaced HA_* variables ensure single-broker .env defaults (1/1)
+#       never overwrite multi-broker HA replication (3) and min.insync.replicas (2).
+# ==============================================================================
+
+x-default-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-ha-kafka-common: &ha-kafka-common
+  image: apache/kafka:3.9.0
+  restart: unless-stopped
+  networks:
+    - backend
+  security_opt:
+    - "no-new-privileges:true"
+  logging: *default-logging
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 1g
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 >/dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 5
+    start_period: 25s
+
+x-ha-kafka-env: &ha-kafka-env
+  KAFKA_PROCESS_ROLES: "broker,controller"
+  CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+  KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093"
+  KAFKA_LISTENERS: "PLAINTEXT://:29092,CONTROLLER://:9093"
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+  KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+  KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  # K-1: Disable auto-creation so topics use explicit partition counts (3/6/6/3)
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+x-ha-role-env: &ha-role-env
+  KAFKA_BOOTSTRAP_SERVERS: ${HA_KAFKA_BOOTSTRAP_SERVERS:-kafka-1:29092,kafka-2:29092,kafka-3:29092}
+  KAFKA_TOPIC_REPLICATION_FACTOR: ${HA_KAFKA_TOPIC_REPLICATION_FACTOR:-3}
+  KAFKA_MIN_INSYNC_REPLICAS: ${HA_KAFKA_MIN_INSYNC_REPLICAS:-2}
+
+x-ha-role-service: &ha-role-service
+  depends_on: !override
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    kafka-1:
+      condition: service_healthy
+    kafka-2:
+      condition: service_healthy
+    kafka-3:
+      condition: service_healthy
+  environment: *ha-role-env
+
+services:
+  # Disable single-broker dev/prod kafka service cleanly
+  kafka:
+    profiles:
+      - single-broker-disabled
+
+  kafka-1:
+    <<: *ha-kafka-common
+    environment:
+      <<: *ha-kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-1:29092"
+    volumes:
+      - kafka_1_data:/tmp/kraft-combined-logs
+
+  kafka-2:
+    <<: *ha-kafka-common
+    environment:
+      <<: *ha-kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-2:29092"
+    volumes:
+      - kafka_2_data:/tmp/kraft-combined-logs
+
+  kafka-3:
+    <<: *ha-kafka-common
+    environment:
+      <<: *ha-kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-3:29092"
+    volumes:
+      - kafka_3_data:/tmp/kraft-combined-logs
+
+  api:
+    <<: *ha-role-service
+
+  outbox:
+    <<: *ha-role-service
+
+  scheduler:
+    <<: *ha-role-service
+
+  worker:
+    <<: *ha-role-service
+
+  result:
+    <<: *ha-role-service
+
+  notification:
+    <<: *ha-role-service
+
+volumes:
+  kafka_1_data:
+  kafka_2_data:
+  kafka_3_data:

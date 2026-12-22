@@ -44,6 +44,18 @@ public class NotificationProperties {
 
     private String from = "";
 
+    @Min(1)
+    private int retentionDays = 90;
+
+    @Min(1)
+    private long retentionCleanupIntervalMs = 3_600_000L;
+
+    @Min(0)
+    private long retentionInitialDelayMs = 60_000L;
+
+    @Min(1)
+    private int retentionDeleteBatchSize = 1000;
+
     public String getKafkaConsumerGroup() {
         return kafkaConsumerGroup;
     }
@@ -154,5 +166,49 @@ public class NotificationProperties {
 
     public void setFrom(String from) {
         this.from = from == null ? "" : from.trim();
+    }
+
+    public int getRetentionDays() {
+        return retentionDays;
+    }
+
+    public void setRetentionDays(int retentionDays) {
+        if (retentionDays < 1) {
+            throw new IllegalArgumentException("retentionDays must be >= 1");
+        }
+        this.retentionDays = retentionDays;
+    }
+
+    public long getRetentionCleanupIntervalMs() {
+        return retentionCleanupIntervalMs;
+    }
+
+    public void setRetentionCleanupIntervalMs(long retentionCleanupIntervalMs) {
+        if (retentionCleanupIntervalMs < 1L) {
+            throw new IllegalArgumentException("retentionCleanupIntervalMs must be >= 1");
+        }
+        this.retentionCleanupIntervalMs = retentionCleanupIntervalMs;
+    }
+
+    public long getRetentionInitialDelayMs() {
+        return retentionInitialDelayMs;
+    }
+
+    public void setRetentionInitialDelayMs(long retentionInitialDelayMs) {
+        if (retentionInitialDelayMs < 0L) {
+            throw new IllegalArgumentException("retentionInitialDelayMs must be >= 0");
+        }
+        this.retentionInitialDelayMs = retentionInitialDelayMs;
+    }
+
+    public int getRetentionDeleteBatchSize() {
+        return retentionDeleteBatchSize;
+    }
+
+    public void setRetentionDeleteBatchSize(int retentionDeleteBatchSize) {
+        if (retentionDeleteBatchSize < 1) {
+            throw new IllegalArgumentException("retentionDeleteBatchSize must be >= 1");
+        }
+        this.retentionDeleteBatchSize = retentionDeleteBatchSize;
     }
 }

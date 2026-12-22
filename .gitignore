@@ -41,3 +41,10 @@ build/
 .DS_Store
 Thumbs.db
 *.log
+
+### Runtime TLS Certs & Backups (Phase 8) ###
+deploy/nginx/certs/
+backups/
+*.tar.gz
+*.pem
+*.key
